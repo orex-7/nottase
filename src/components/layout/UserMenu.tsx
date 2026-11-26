@@ -17,8 +17,7 @@ interface UserMenuProps {
 
 /**
  * Botão de perfil do usuário: o avatar abre um menu com "Conta" (foto, nome e
- * e-mail) e "Sair" (encerra a sessão). Usado tanto no cabeçalho quanto no topo
- * da sidebar (no desktop, ao lado do logo).
+ * e-mail) e "Sair" (encerra a sessão). Usado no topo da sidebar, ao lado do logo.
  */
 export function UserMenu({
   userName,

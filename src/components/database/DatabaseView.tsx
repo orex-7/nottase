@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   DndContext,
@@ -45,6 +45,7 @@ import {
   CircleDashed,
   Clock,
   Coins,
+  EllipsisVertical,
   ExternalLink,
   Eye,
   EyeOff,
@@ -163,6 +164,8 @@ import {
   OPTION_COLORS,
   optionsForColumn,
   relatedDatabaseFor,
+  resolveColumnDropTarget,
+  resolveRowDropTarget,
   ROW_GUTTER_WIDTH,
   rowTitleOf,
   STATUS_CATEGORIES,
@@ -176,8 +179,11 @@ import {
   tagById,
   titleColumnOf,
 } from "@/components/database/database-fields";
-import type { TableGroup } from "@/components/database/database-fields";
-import {
+import type {
+  ColumnRect,
+  RowRect,
+  TableGroup,
+} from "@/components/database/database-fields";import {
   RECURRENCE_ENDS,
   RECURRENCE_FREQUENCIES,
   describeRecurrence,
@@ -222,7 +228,7 @@ import {
   useRollupValues,
 } from "@/components/database/use-rollup-values";
 import { useColumnAggregates } from "@/components/database/use-column-aggregates";
-import { DatabaseItemPopover } from "@/components/calendar/DatabaseItemPopover";
+import { DatabaseItemPopover } from "@/components/database/DatabaseItemPopover";
 import {
   EMPTY_FILTER_IDS,
   EMPTY_FILTER_VALUES,
@@ -240,10 +246,9 @@ import {
   type PersistedViews,
 } from "@/components/database/database-views";
 import {
-  useCalendarStore,
-  type AppView,
+  useAppStore,
   type DatabaseFocusRequest,
-} from "@/store/useCalendarStore";
+} from "@/store/useAppStore";
 import type { WorkspaceSearchResult } from "@/components/database/workspace-search";
 import { OpenDatabaseBar } from "@/components/database/OpenDatabaseBar";
 import { cn } from "@/lib/utils";
@@ -284,6 +289,7 @@ import {
   updateDatabaseName,
   updateProjectCategory,
   updateProject,
+  updateProjectName,
   updateRowPositions,
   updateRowValues,
   DEFAULT_PROJECT_NAME,
@@ -323,6 +329,9 @@ import type {
 } from "@/types/database";
 import {
   PAGE_CONTENT_KEY,
+  PAGE_COVER_KEY,
+  PAGE_COVER_POSITION_KEY,
+  PAGE_ICON_KEY,
   WEEKDAY_LABELS,
   recurrenceOccurrences,
 } from "@/types/database";
@@ -680,7 +689,43 @@ interface DatabaseTableProps {
   onFocusApplied?: () => void;
 }
 
-function DatabaseTable({
+/**
+ * Comparador do `DatabaseTable` memoizado: todas as props são tratadas por
+ * identidade. `database` (e `allDatabases`) mudam legitimamente por
+ * `patchDatabase` quando linhas/colunas/templates são editados, então basta a
+ * igualdade referencial para o `memo` ser correto — e passam a ser estáveis
+ * quando a mutação é de **outro** database (não re-renderiza a tabela aberta).
+ */
+function areDatabaseTablePropsEqual(
+  prev: DatabaseTableProps,
+  next: DatabaseTableProps,
+): boolean {
+  return (
+    prev.database === next.database &&
+    prev.allDatabases === next.allDatabases &&
+    prev.viewId === next.viewId &&
+    prev.linkedDatabaseId === next.linkedDatabaseId &&
+    prev.focusRequest === next.focusRequest &&
+    prev.onRename === next.onRename &&
+    prev.onUpdateIcon === next.onUpdateIcon &&
+    prev.onUpdateColumns === next.onUpdateColumns &&
+    prev.onAddRow === next.onAddRow &&
+    prev.onUpdateCell === next.onUpdateCell &&
+    prev.onDeleteRow === next.onDeleteRow &&
+    prev.onReorderRows === next.onReorderRows &&
+    prev.onRowsReordered === next.onRowsReordered &&
+    prev.onAddTemplate === next.onAddTemplate &&
+    prev.onDeleteTemplate === next.onDeleteTemplate &&
+    prev.onApplyTemplate === next.onApplyTemplate &&
+    prev.onDeleteDatabase === next.onDeleteDatabase &&
+    prev.onOpenDatabase === next.onOpenDatabase &&
+    prev.onError === next.onError &&
+    prev.onPatchDatabase === next.onPatchDatabase &&
+    prev.onFocusApplied === next.onFocusApplied
+  );
+}
+
+const DatabaseTable = memo(function DatabaseTable({
   database,
   allDatabases,
   viewId,
@@ -893,6 +938,44 @@ function DatabaseTable({
     height: number;
   } | null>(null);
 
+  /**
+   * Geometria do alvo do arraste, medida **uma vez** no início do arraste: a
+   * cada evento de movimento o dnd-kit dispara `onDragMove` e, sem o cache,
+   * cada um fazia `querySelectorAll` + `getBoundingClientRect()` de todas as
+   * células/linhas (layout síncrono = "layout thrashing"). São refs (não
+   * estado) porque medir não deve re-renderizar.
+   */
+  const columnRectsRef = useRef<ColumnRect[]>([]);
+  const rowRectsRef = useRef<RowRect[]>([]);
+  /**
+   * Posições do ponteiro mais recentes: o frame de `requestAnimationFrame`
+   * lê a daqui, então só calculamos o alvo do último movimento (coalescing).
+   */
+  const lastColumnCenterRef = useRef<number | null>(null);
+  const lastRowCenterRef = useRef<number | null>(null);
+  /** Id do `requestAnimationFrame` pendente de cada alvo (`null` = nenhum). */
+  const pendingColumnMoveRef = useRef<number | null>(null);
+  const pendingRowMoveRef = useRef<number | null>(null);
+  /**
+   * Espelho síncrono da pré-visualização das colunas (`columnDragOrder`): o
+   * update do estado é assíncrono, e como o commit no `DragEnd` pode acontecer
+   * antes do rAF/setState do último movimento serem aplicados, o commit lê
+   * **desta** ref para gravar sempre a última ordem calculada.
+   */
+  const columnDragOrderRef = useRef<Column[] | null>(null);
+  /**
+   * Espelho síncrono de `rowDropBeforeId` pelo mesmo motivo: no `DragEnd` o
+   * movimento final é aplicado de forma síncrona e o `setState` pode não ter
+   * sido refletido quando `moveRow` lê o alvo.
+   */
+  const rowDropBeforeIdRef = useRef<string | null>(null);
+  /**
+   * Espelhos dos estados de arraste para o `onScroll` do container remede a
+   * geometria sem depender de closures antigas (o handler é estável).
+   */
+  const draggingRowIdRef = useRef<string | null>(null);
+  const draggingColumnIdRef = useRef<string | null>(null);
+
   // --- Drag and drop (dnd-kit) --------------------------------------------
   const sensors = useSensors(
     // Mouse: uma pequena distância evita que um clique simples vire arraste — o
@@ -936,11 +1019,101 @@ function DatabaseTable({
       : rect.left + rect.width / 2;
   }
 
+  /**
+   * Mede os retângulos das células de cabeçalho **uma vez** (creche no
+   * `DragStart` e no `onScroll` do container) e guarda na ref. A ordem do
+   * array é a ordem renderizada no momento da medição, que é a régua usada
+   * para o hit-test do arraste de colunas.
+   */
+  function measureColumnRects() {
+    const cells =
+      tableHeadRef.current?.querySelectorAll<HTMLTableCellElement>(
+        "[data-column-cell]",
+      );
+    if (!cells) {
+      columnRectsRef.current = [];
+      return;
+    }
+    columnRectsRef.current = Array.from(cells).map((cell) => {
+      const rect = cell.getBoundingClientRect();
+      return {
+        id: cell.dataset.columnCell ?? "",
+        left: rect.left,
+        right: rect.right,
+        width: rect.width,
+      };
+    });
+  }
+
+  /**
+   * Mede os retângulos das linhas renderizadas **uma vez** (cache no
+   * `DragStart` e no `onScroll`). Captura `nextId` a partir da próxima `<tr>`
+   * (substitui o `nextElementSibling` do cálculo por movimento).
+   */
+  function measureRowRects() {
+    const rows =
+      tableScrollRef.current?.querySelectorAll<HTMLTableRowElement>(
+        "tr[data-row-id]",
+      );
+    if (!rows) {
+      rowRectsRef.current = [];
+      return;
+    }
+    const list = Array.from(rows);
+    rowRectsRef.current = list.map((tr, i) => {
+      const rect = tr.getBoundingClientRect();
+      return {
+        id: tr.dataset.rowId ?? "",
+        top: rect.top,
+        bottom: rect.bottom,
+        height: rect.height,
+        nextId: list[i + 1]?.dataset.rowId ?? null,
+      };
+    });
+  }
+
+  /** Cancela os `requestAnimationFrame` de drag agendados (end/cancel/unmount). */
+  function cancelPendingDragFrames() {
+    if (pendingColumnMoveRef.current !== null) {
+      cancelAnimationFrame(pendingColumnMoveRef.current);
+      pendingColumnMoveRef.current = null;
+    }
+    if (pendingRowMoveRef.current !== null) {
+      cancelAnimationFrame(pendingRowMoveRef.current);
+      pendingRowMoveRef.current = null;
+    }
+  }
+
+  /**
+   * Aplica de forma **síncrona** o alvo do último movimento antes do commit no
+   * `DragEnd`: como o `DragEnd` cancela os rAFs pendentes, sem este flush o
+   * movimento final seria perdido e a ordem gravada ficaria um frame atrás.
+   */
+  function flushPendingDragFrames() {
+    if (pendingColumnMoveRef.current !== null) {
+      cancelAnimationFrame(pendingColumnMoveRef.current);
+      pendingColumnMoveRef.current = null;
+      const latest = lastColumnCenterRef.current;
+      const draggedId = draggingColumnIdRef.current;
+      if (latest !== null && draggedId !== null) {
+        applyColumnDropTarget(draggedId, latest);
+      }
+    }
+    if (pendingRowMoveRef.current !== null) {
+      cancelAnimationFrame(pendingRowMoveRef.current);
+      pendingRowMoveRef.current = null;
+      const latest = lastRowCenterRef.current;
+      if (latest !== null) applyRowDropTarget(latest);
+    }
+  }
+
   function handleDragStart(event: DragStartEvent) {
     const data = event.active.data.current;
     if (data?.type === "column") {
       const columnId = String(data.columnId);
+      draggingColumnIdRef.current = columnId;
       setDraggingColumnId(columnId);
+      columnDragOrderRef.current = visibleColumns;
       setColumnDragOrder(visibleColumns);
       // Mede a célula para a prévia ficar com o mesmo tamanho (largura/altura).
       const cell = tableHeadRef.current?.querySelector<HTMLTableCellElement>(
@@ -950,9 +1123,50 @@ function DatabaseTable({
       setDraggingColumnBox(
         rect ? { width: rect.width, height: rect.height } : null,
       );
+      // Cache da geometria: o `handleDragMove` passa a não ler o DOM.
+      measureColumnRects();
       return;
     }
-    if (data?.type === "row") setDraggingRowId(String(data.rowId));
+    if (data?.type === "row") {
+      const rowId = String(data.rowId);
+      draggingRowIdRef.current = rowId;
+      rowDropBeforeIdRef.current = null;
+      setDraggingRowId(rowId);
+      measureRowRects();
+    }
+  }
+
+  /** Aplica ao estado a coluna-alvo calculada sobre a geometria cacheada. */
+  function applyColumnDropTarget(draggedId: string, center: number) {
+    const target = resolveColumnDropTarget(
+      columnRectsRef.current,
+      draggedId,
+      center,
+    );
+    if (!target) return;
+    const base = columnDragOrderRef.current ?? visibleColumns;
+    const idx = base.findIndex((c) => c.id === target.targetId);
+    if (idx === -1) return;
+    const beforeId = target.after
+      ? (base[idx + 1]?.id ?? null)
+      : target.targetId;
+    const next = moveColumnTo(base, draggedId, beforeId);
+    // `moveColumnTo` devolve o mesmo array quando nada muda: evita re-render.
+    if (next === base) return;
+    // Atualiza a ref antes do estado para o commit do `DragEnd` já ver a ordem.
+    columnDragOrderRef.current = next;
+    setColumnDragOrder(next);
+  }
+
+  /** Aplica ao estado a linha-alvo calculada sobre a geometria cacheada. */
+  function applyRowDropTarget(center: number) {
+    const next = resolveRowDropTarget(rowRectsRef.current, center);
+    if (next === undefined) return;
+    // Guarda contra no-op (como o antigo update funcional) e mantém o espelho
+    // síncrono que o `DragEnd` lê para gravar o alvo final.
+    if (rowDropBeforeIdRef.current === next) return;
+    rowDropBeforeIdRef.current = next;
+    setRowDropBeforeId(next);
   }
 
   function handleDragMove(event: DragMoveEvent) {
@@ -962,80 +1176,48 @@ function DatabaseTable({
 
     if (data?.type === "column") {
       const draggedId = String(data.columnId);
-      // Mede o DOM (que já reflete a pré-visualização) para achar a coluna sob o
-      // centro do arraste e move a arrastada para antes/depois dela.
-      const cells = tableHeadRef.current?.querySelectorAll<HTMLTableCellElement>(
-        "[data-column-cell]",
-      );
-      let targetId: string | null = null;
-      let after = false;
-      let lastId: string | null = null;
-      if (cells) {
-        for (const cell of Array.from(cells)) {
-          const id = cell.dataset.columnCell ?? null;
-          if (!id || id === draggedId) continue;
-          lastId = id;
-          const rect = cell.getBoundingClientRect();
-          if (center >= rect.left && center <= rect.right) {
-            targetId = id;
-            after = center - rect.left > rect.width / 2;
-          }
-        }
-      }
-      if (!targetId) {
-        // Fora das colunas: se o centro passou da última, vai para o fim.
-        const last = lastId
-          ? tableHeadRef.current?.querySelector<HTMLTableCellElement>(
-              `[data-column-cell="${lastId}"]`,
-            )
-          : null;
-        const rect = last?.getBoundingClientRect();
-        if (!lastId || !rect || center <= rect.right) return;
-        targetId = lastId;
-        after = true;
-      }
-      setColumnDragOrder((cur) => {
-        const base = cur ?? visibleColumns;
-        const idx = base.findIndex((c) => c.id === targetId);
-        if (idx === -1) return base;
-        const beforeId = after ? (base[idx + 1]?.id ?? null) : targetId;
-        return moveColumnTo(base, draggedId, beforeId);
+      lastColumnCenterRef.current = center;
+      // Coalescing: um único frame avalia o último ponteiro conhecido.
+      if (pendingColumnMoveRef.current !== null) return;
+      pendingColumnMoveRef.current = requestAnimationFrame(() => {
+        pendingColumnMoveRef.current = null;
+        const latest = lastColumnCenterRef.current;
+        if (latest === null) return;
+        applyColumnDropTarget(draggedId, latest);
       });
       return;
     }
 
     if (data?.type === "row") {
-      const rows = tableScrollRef.current?.querySelectorAll<HTMLTableRowElement>(
-        "tr[data-row-id]",
-      );
-      if (!rows) return;
-      let next: string | null | undefined;
-      for (const tr of Array.from(rows)) {
-        const rect = tr.getBoundingClientRect();
-        if (center < rect.top || center > rect.bottom) continue;
-        const id = tr.dataset.rowId ?? null;
-        if (!id) continue;
-        next =
-          center - rect.top > rect.height / 2
-            ? ((tr.nextElementSibling as HTMLTableRowElement | null)?.dataset
-                .rowId ?? null)
-            : id;
-        break;
-      }
-      if (next === undefined) return;
-      setRowDropBeforeId((cur) => (cur === next ? cur : next));
+      lastRowCenterRef.current = center;
+      if (pendingRowMoveRef.current !== null) return;
+      pendingRowMoveRef.current = requestAnimationFrame(() => {
+        pendingRowMoveRef.current = null;
+        const latest = lastRowCenterRef.current;
+        if (latest === null) return;
+        applyRowDropTarget(latest);
+      });
     }
   }
 
   function handleDragEnd(event: DragEndEvent) {
     const data = event.active.data.current;
+    // Aplica o último alvo pendente antes do commit (evita perder o frame final).
+    flushPendingDragFrames();
     if (data?.type === "column") {
+      draggingColumnIdRef.current = null;
+      columnRectsRef.current = [];
+      lastColumnCenterRef.current = null;
       commitColumnDrag();
       return;
     }
     if (data?.type === "row") {
       const draggedId = String(data.rowId);
-      const beforeId = rowDropBeforeId;
+      draggingRowIdRef.current = null;
+      rowRectsRef.current = [];
+      lastRowCenterRef.current = null;
+      const beforeId = rowDropBeforeIdRef.current;
+      rowDropBeforeIdRef.current = null;
       setDraggingRowId(null);
       setRowDropBeforeId(null);
       moveRow(draggedId, beforeId);
@@ -1043,12 +1225,36 @@ function DatabaseTable({
   }
 
   function handleDragCancel() {
+    cancelPendingDragFrames();
+    draggingColumnIdRef.current = null;
+    draggingRowIdRef.current = null;
+    columnRectsRef.current = [];
+    rowRectsRef.current = [];
+    lastColumnCenterRef.current = null;
+    lastRowCenterRef.current = null;
+    columnDragOrderRef.current = null;
+    rowDropBeforeIdRef.current = null;
     setDraggingColumnId(null);
     setColumnDragOrder(null);
     setDraggingColumnBox(null);
     setDraggingRowId(null);
     setRowDropBeforeId(null);
   }
+
+  /**
+   * Remede a geometria quando a tabela rola durante o arraste: como os `rects`
+   * foram cacheados no `DragStart`, rolar os desatualiza. Só faz sentido medir
+   * se houver arraste ativo (evita custo no scroll normal). Lê os espelhos
+   * (`*Ref`) para ser estável e não capturar estado antigo.
+   */
+  const handleTableScroll = useCallback(() => {
+    if (draggingColumnIdRef.current !== null) measureColumnRects();
+    if (draggingRowIdRef.current !== null) measureRowRects();
+  }, []);
+
+  // Nunca deixar um frame de drag agendado sobreviver à desmontagem.
+  useEffect(() => cancelPendingDragFrames, []);
+
 
   /** Id da linha recém-criada pelo botão "+" que deve receber foco no 1º campo. */
   const [pendingFocusRowId, setPendingFocusRowId] = useState<string | null>(null);
@@ -1073,6 +1279,8 @@ function DatabaseTable({
   const [filterOperatorChipId, setFilterOperatorChipId] = useState<
     string | null
   >(null);
+  /** Id do chip cujo menu "⋯" (opções do filtro) está aberto. */
+  const [filterChipMenuId, setFilterChipMenuId] = useState<string | null>(null);
   /** Posição (viewport) do popover de opções do filtro. */
   const [filterChipPos, setFilterChipPos] = useState<{
     top: number;
@@ -1177,6 +1385,8 @@ function DatabaseTable({
   const [pageLayout, setPageLayout] = useState<PageLayout>(() =>
     loadPageLayout(viewId),
   );
+  /** Largura (px) do painel "à direita" da página do item, ajustável por arraste. */
+  const [rightPanelWidth, setRightPanelWidth] = useState(56 * 16);
   /** Visualizações criadas pelo usuário sobre este database (tabela/kanban). */
   const [views, setViews] = useState<DbView[]>(() => {
     const base = loadPersistedViews(viewId)?.views ?? initialViews(columns);
@@ -1379,7 +1589,10 @@ function DatabaseTable({
   // --- Configuração do gráfico por visualização ---------------------------
   // Cada visualização "Gráfico" tem sua própria configuração (formato, eixos...).
   /** Configuração do gráfico da visualização ativa (padrão quando ausente). */
-  const chartConfig = activeViewRecord?.chart ?? defaultChartConfig(columns);
+  const chartConfig = useMemo(
+    () => activeViewRecord?.chart ?? defaultChartConfig(columns),
+    [activeViewRecord?.chart, columns],
+  );
 
   /** Aplica um patch na configuração do gráfico da visualização ativa. */
   function updateChartConfig(patch: Partial<ChartConfig>) {
@@ -1625,7 +1838,9 @@ function DatabaseTable({
         target.closest("[data-filter-chip-trigger]") ||
         target.closest("[data-filter-chip-popover]") ||
         target.closest("[data-filter-operator-trigger]") ||
-        target.closest("[data-filter-operator-popover]")
+        target.closest("[data-filter-operator-popover]") ||
+        target.closest("[data-filter-chip-menu-trigger]") ||
+        target.closest("[data-filter-chip-menu]")
       ) {
         return;
       }
@@ -1641,6 +1856,7 @@ function DatabaseTable({
       setIsFilterBarOpen(false);
       setFilterChipId(null);
       setFilterOperatorChipId(null);
+      setFilterChipMenuId(null);
     }
     document.addEventListener("pointerdown", handlePointerDown);
     return () => document.removeEventListener("pointerdown", handlePointerDown);
@@ -1652,6 +1868,7 @@ function DatabaseTable({
     isFilterBarOpen,
     filterChipId,
     filterOperatorChipId,
+    filterChipMenuId,
   ]);
 
   /** Linhas completas, carregadas sob demanda para Kanban/Gráfico (a Tabela é
@@ -2368,53 +2585,64 @@ function DatabaseTable({
     }
   }, [viewMenuId, views, visibleViewsStart, visibleViewCount]);
 
-  function updateCell(rowId: string, columnId: string, value: CellValue) {
-    const previous = tableRows.find((r) => r.id === rowId)?.values;
-    // Reflete a edição na lista paginada; em erro, reverte só esta linha.
-    patchTableRows((prevRows) =>
-      prevRows.map((r) =>
-        r.id === rowId ? { ...r, values: { ...r.values, [columnId]: value } } : r,
-      ),
-    );
-    // As visões Kanban/Gráfico usam `allRows` (conjunto completo), não a lista
-    // paginada da Tabela: patcheia também para refletir a edição sem reload.
-    patchAllRows((prevRows) =>
-      prevRows.map((r) =>
-        r.id === rowId ? { ...r, values: { ...r.values, [columnId]: value } } : r,
-      ),
-    );
-    // Título mudou: os chips de relação que apontam para esta linha ficam stale.
-    if (titleColumnOf(columns)?.id === columnId) invalidateRelatedRows([rowId]);
-    // Se a coluna for alvo de rollup em alguma tabela, os rollups que a agregam
-    // ficam stale; senão, só os rollups da própria linha.
-    const isRollupTarget = allDatabases.some((db) =>
-      db.columns.some(
-        (c) => c.type === "rollup" && c.rollup?.targetPropertyId === columnId,
-      ),
-    );
-    // `staleRollupValues` mantém o valor visível enquanto recalcula (sem piscar).
-    if (isRollupTarget) staleRollupValues();
-    else staleRollupValues([rowId]);
-    // O rodapé ("Calcular") depende dos valores: recalcula (agrupado no hook).
-    setDataRevision((r) => r + 1);
-    void Promise.resolve(onUpdateCell(databaseId, rowId, columnId, value)).catch(
-      () => {
-        if (!previous) return;
-        patchTableRows((prevRows) =>
-          prevRows.map((r) =>
-            r.id === rowId ? { ...r, values: previous } : r,
-          ),
-        );
-        patchAllRows((prevRows) =>
-          prevRows.map((r) =>
-            r.id === rowId ? { ...r, values: previous } : r,
-          ),
-        );
-        // Revertida a edição, o rodapé volta ao valor do servidor.
-        setDataRevision((r) => r + 1);
-      },
-    );
-  }
+  const updateCell = useCallback(
+    (rowId: string, columnId: string, value: CellValue) => {
+      const previous = tableRows.find((r) => r.id === rowId)?.values;
+      // Reflete a edição na lista paginada; em erro, reverte só esta linha.
+      patchTableRows((prevRows) =>
+        prevRows.map((r) =>
+          r.id === rowId ? { ...r, values: { ...r.values, [columnId]: value } } : r,
+        ),
+      );
+      // As visões Kanban/Gráfico usam `allRows` (conjunto completo), não a lista
+      // paginada da Tabela: patcheia também para refletir a edição sem reload.
+      patchAllRows((prevRows) =>
+        prevRows.map((r) =>
+          r.id === rowId ? { ...r, values: { ...r.values, [columnId]: value } } : r,
+        ),
+      );
+      // Título mudou: os chips de relação que apontam para esta linha ficam stale.
+      if (titleColumnOf(columns)?.id === columnId) invalidateRelatedRows([rowId]);
+      // Se a coluna for alvo de rollup em alguma tabela, os rollups que a agregam
+      // ficam stale; senão, só os rollups da própria linha.
+      const isRollupTarget = allDatabases.some((db) =>
+        db.columns.some(
+          (c) => c.type === "rollup" && c.rollup?.targetPropertyId === columnId,
+        ),
+      );
+      // `staleRollupValues` mantém o valor visível enquanto recalcula (sem piscar).
+      if (isRollupTarget) staleRollupValues();
+      else staleRollupValues([rowId]);
+      // O rodapé ("Calcular") depende dos valores: recalcula (agrupado no hook).
+      setDataRevision((r) => r + 1);
+      void Promise.resolve(onUpdateCell(databaseId, rowId, columnId, value)).catch(
+        () => {
+          if (!previous) return;
+          patchTableRows((prevRows) =>
+            prevRows.map((r) =>
+              r.id === rowId ? { ...r, values: previous } : r,
+            ),
+          );
+          patchAllRows((prevRows) =>
+            prevRows.map((r) =>
+              r.id === rowId ? { ...r, values: previous } : r,
+            ),
+          );
+          // Revertida a edição, o rodapé volta ao valor do servidor.
+          setDataRevision((r) => r + 1);
+        },
+      );
+    },
+    [
+      tableRows,
+      patchTableRows,
+      columns,
+      allDatabases,
+      databaseId,
+      onUpdateCell,
+      patchAllRows,
+    ],
+  );
 
   /**
    * Aplica a diferença entre os alvos atuais e a nova lista de uma relação,
@@ -2555,35 +2783,41 @@ function DatabaseTable({
    * a linha na ordem global (logo antes de `beforeRowId`, ou no fim quando null).
    * A nova ordem é persistida como `position` de cada linha.
    */
-  function moveCard(
-    rowId: string,
-    columnId: string,
-    value: CellValue,
-    beforeRowId: string | null,
-  ) {
-    updateCell(rowId, columnId, value);
-    const ordered = rows.filter((r) => r.id !== rowId).map((r) => r.id);
-    const targetIndex = beforeRowId ? ordered.indexOf(beforeRowId) : -1;
-    const insertAt = targetIndex === -1 ? ordered.length : targetIndex;
-    ordered.splice(insertAt, 0, rowId);
-    // Reordena `allRows` (fonte do Kanban) para a nova posição valer sem reload.
-    const orderMap = new Map(ordered.map((id, index) => [id, index]));
-    patchAllRows((prev) =>
-      [...prev].sort(
-        (a, b) =>
-          (orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
-          (orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER),
-      ),
-    );
-    onReorderRows(databaseId, ordered);
-  }
+  const moveCard = useCallback(
+    (
+      rowId: string,
+      columnId: string,
+      value: CellValue,
+      beforeRowId: string | null,
+    ) => {
+      updateCell(rowId, columnId, value);
+      const ordered = rows.filter((r) => r.id !== rowId).map((r) => r.id);
+      const targetIndex = beforeRowId ? ordered.indexOf(beforeRowId) : -1;
+      const insertAt = targetIndex === -1 ? ordered.length : targetIndex;
+      ordered.splice(insertAt, 0, rowId);
+      // Reordena `allRows` (fonte do Kanban) para a nova posição valer sem reload.
+      const orderMap = new Map(ordered.map((id, index) => [id, index]));
+      patchAllRows((prev) =>
+        [...prev].sort(
+          (a, b) =>
+            (orderMap.get(a.id) ?? Number.MAX_SAFE_INTEGER) -
+            (orderMap.get(b.id) ?? Number.MAX_SAFE_INTEGER),
+        ),
+      );
+      onReorderRows(databaseId, ordered);
+    },
+    [updateCell, rows, patchAllRows, onReorderRows, databaseId],
+  );
 
   /** Atualiza nome/tipo de uma coluna (propriedade). */
-  function updateColumn(id: string, patch: Partial<Column>) {
-    setColumns((prev) =>
-      prev.map((c) => (c.id === id ? { ...c, ...patch } : c)),
-    );
-  }
+  const updateColumn = useCallback(
+    (id: string, patch: Partial<Column>) => {
+      setColumns((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, ...patch } : c)),
+      );
+    },
+    [setColumns],
+  );
 
   /**
    * Define (ou limpa) a agregação do rodapé de uma coluna **na visão ativa**.
@@ -2667,85 +2901,130 @@ function DatabaseTable({
     window.addEventListener("pointerup", onUp);
   }
 
-  function addRow(
-    initialValues?: Record<string, CellValue>,
-    afterRowId?: string | null,
-    focusNewRow = false,
-  ) {
-    // A linha nova nasce com os valores dos filtros da visão ativa (como no
-    // Notion): assim ela **casa** com o filtro e aparece também nas outras
-    // visões. Sem isso ela nasceria vazia: apareceria só na visão em que foi
-    // criada (pelo patch local abaixo) e sumiria ao trocar de visão, porque o
-    // filtro roda no servidor.
-    const seeded: Record<string, CellValue> = {};
-    for (const id of filterColumnIds) {
-      const column = columns.find((c) => c.id === id);
-      if (!column) continue;
-      const { operator, value } = normalizeFilter(
-        filterOperators[id],
-        filterValues[id],
+  /** Largura mínima/máxima (px) do painel "à direita" da página do item. */
+  const MIN_RIGHT_PANEL_WIDTH = 360;
+  const MAX_RIGHT_PANEL_WIDTH = 1280;
+
+  /**
+   * Redimensiona o painel "à direita" arrastando a alça da borda esquerda.
+   * Arrastar para a esquerda aumenta a largura do painel (a borda anda para a
+   * esquerda); para a direita, diminui.
+   */
+  function startRightPanelResize(event: ReactPointerEvent<HTMLDivElement>) {
+    event.preventDefault();
+    event.stopPropagation();
+    const startX = event.clientX;
+    const startWidth = rightPanelWidth;
+
+    const onMove = (e: PointerEvent) => {
+      const next = Math.min(
+        MAX_RIGHT_PANEL_WIDTH,
+        Math.max(MIN_RIGHT_PANEL_WIDTH, startWidth + (startX - e.clientX)),
       );
-      // Só "é <valor>": os outros operadores não têm valor para preencher
-      // ("está vazio" já nasce satisfeito; "não é"/"não está vazio" são abertos).
-      if (operator !== "is" || value === null) continue;
-      seeded[id] = column.type === "multi_select" ? [value] : value;
-    }
-    // Valores explícitos do chamador têm prioridade sobre os do filtro.
-    const values = { ...seeded, ...(initialValues ?? {}) };
-    // Posição calculada entre os vizinhos **carregados** (gaps de 1000) — o
-    // wrapper não tem mais a lista completa de linhas.
-    let position: number | null = null;
-    if (afterRowId) {
-      const at = tableRows.findIndex((r) => r.id === afterRowId);
-      if (at >= 0) {
-        position = gapPositionBetween(tableRows[at], tableRows[at + 1] ?? null);
-      }
-    }
-    return onAddRow(databaseId, values, afterRowId, position).then((created) => {
-      if (created) {
-        // "Fixa" a linha criada: com busca ativa ela não casa com o texto
-        // buscado, mas deve continuar visível (sem limpar a busca).
-        setPinnedRowIds((prev) => {
-          const next = new Set(prev);
-          next.add(created.id);
-          return next;
-        });
-        if (focusNewRow) setPendingFocusRowId(created.id);
-        // Reflete a nova linha na lista paginada (sem recarregar a página).
-        patchTableRows((prevRows) => {
-          const at = afterRowId
-            ? prevRows.findIndex((r) => r.id === afterRowId)
-            : -1;
-          const nextRows = [...prevRows];
-          nextRows.splice(at === -1 ? nextRows.length : at + 1, 0, created);
-          return nextRows;
-        });
-        // Kanban/Gráfico usam `allRows`: reflete a nova linha também.
-        patchAllRows((prevRows) => {
-          if (prevRows.some((r) => r.id === created.id)) return prevRows;
-          const at = afterRowId
-            ? prevRows.findIndex((r) => r.id === afterRowId)
-            : -1;
-          const nextRows = [...prevRows];
-          nextRows.splice(at === -1 ? nextRows.length : at + 1, 0, created);
-          return nextRows;
-        });
-        // Nova linha: o rodapé ("Calcular") recalcula (contagens/somas).
-        setDataRevision((r) => r + 1);
-      }
-      return created;
-    });
+      setRightPanelWidth(Math.round(next));
+    };
+
+    const onUp = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
   }
 
+  const addRow = useCallback(
+    (
+      initialValues?: Record<string, CellValue>,
+      afterRowId?: string | null,
+      focusNewRow = false,
+    ) => {
+      // A linha nova nasce com os valores dos filtros da visão ativa (como no
+      // Notion): assim ela **casa** com o filtro e aparece também nas outras
+      // visões. Sem isso ela nasceria vazia: apareceria só na visão em que foi
+      // criada (pelo patch local abaixo) e sumiria ao trocar de visão, porque o
+      // filtro roda no servidor.
+      const seeded: Record<string, CellValue> = {};
+      for (const id of filterColumnIds) {
+        const column = columns.find((c) => c.id === id);
+        if (!column) continue;
+        const { operator, value } = normalizeFilter(
+          filterOperators[id],
+          filterValues[id],
+        );
+        // Só "é <valor>": os outros operadores não têm valor para preencher
+        // ("está vazio" já nasce satisfeito; "não é"/"não está vazio" são abertos).
+        if (operator !== "is" || value === null) continue;
+        seeded[id] = column.type === "multi_select" ? [value] : value;
+      }
+      // Valores explícitos do chamador têm prioridade sobre os do filtro.
+      const values = { ...seeded, ...(initialValues ?? {}) };
+      // Posição calculada entre os vizinhos **carregados** (gaps de 1000) — o
+      // wrapper não tem mais a lista completa de linhas.
+      let position: number | null = null;
+      if (afterRowId) {
+        const at = tableRows.findIndex((r) => r.id === afterRowId);
+        if (at >= 0) {
+          position = gapPositionBetween(tableRows[at], tableRows[at + 1] ?? null);
+        }
+      }
+      return onAddRow(databaseId, values, afterRowId, position).then((created) => {
+        if (created) {
+          // "Fixa" a linha criada: com busca ativa ela não casa com o texto
+          // buscado, mas deve continuar visível (sem limpar a busca).
+          setPinnedRowIds((prev) => {
+            const next = new Set(prev);
+            next.add(created.id);
+            return next;
+          });
+          if (focusNewRow) setPendingFocusRowId(created.id);
+          // Reflete a nova linha na lista paginada (sem recarregar a página).
+          patchTableRows((prevRows) => {
+            const at = afterRowId
+              ? prevRows.findIndex((r) => r.id === afterRowId)
+              : -1;
+            const nextRows = [...prevRows];
+            nextRows.splice(at === -1 ? nextRows.length : at + 1, 0, created);
+            return nextRows;
+          });
+          // Kanban/Gráfico usam `allRows`: reflete a nova linha também.
+          patchAllRows((prevRows) => {
+            if (prevRows.some((r) => r.id === created.id)) return prevRows;
+            const at = afterRowId
+              ? prevRows.findIndex((r) => r.id === afterRowId)
+              : -1;
+            const nextRows = [...prevRows];
+            nextRows.splice(at === -1 ? nextRows.length : at + 1, 0, created);
+            return nextRows;
+          });
+          // Nova linha: o rodapé ("Calcular") recalcula (contagens/somas).
+          setDataRevision((r) => r + 1);
+        }
+        return created;
+      });
+    },
+    [
+      filterColumnIds,
+      columns,
+      filterOperators,
+      filterValues,
+      tableRows,
+      onAddRow,
+      databaseId,
+      patchTableRows,
+      patchAllRows,
+    ],
+  );
+
   /** Marca/desmarca a seleção de uma linha (checkbox da coluna gutter). */
-  function toggleRowSelection(id: string) {
+  const toggleRowSelection = useCallback((id: string) => {
     setSelectedRowIds((prev) => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
       return next;
     });
-  }
+  }, []);
 
   /** Marca/desmarca todas as linhas (checkbox do cabeçalho da gutter). */
   function toggleAllRowsSelection() {
@@ -2815,7 +3094,10 @@ function DatabaseTable({
    * `columns`, persistida em `databases.columns`.
    */
   function commitColumnDrag() {
-    const preview = columnDragOrder;
+    // Lê da ref (não do estado): o último movimento pode ter sido aplicado de
+    // forma síncrona no `DragEnd`, e o `setState` ainda não refletiu.
+    const preview = columnDragOrderRef.current;
+    columnDragOrderRef.current = null;
     setDraggingColumnId(null);
     setColumnDragOrder(null);
     setDraggingColumnBox(null);
@@ -2892,27 +3174,30 @@ function DatabaseTable({
     return () => invalidateRelatedRows([rowId]);
   }, [activeRowId]);
 
-  function removeRow(id: string) {
-    const removed = tableRows.find((r) => r.id === id) ?? allRows.find((r) => r.id === id);
-    if (!removed) return;
-    patchTableRows((prevRows) => prevRows.filter((r) => r.id !== id));
-    patchAllRows((prevRows) => prevRows.filter((r) => r.id !== id));
-    // Referências a esta linha passam a exibir "linha removida".
-    invalidateRelatedRows([id]);
-    // Linha removida: o rodapé ("Calcular") recalcula.
-    setDataRevision((r) => r + 1);
-    // Em erro, reinsere a linha na lista carregada (o wrapper não tem a lista).
-    void Promise.resolve(onDeleteRow(databaseId, id, removed)).catch(() => {
-      patchTableRows((prevRows) =>
-        prevRows.some((r) => r.id === id) ? prevRows : [...prevRows, removed],
-      );
-      patchAllRows((prevRows) =>
-        prevRows.some((r) => r.id === id) ? prevRows : [...prevRows, removed],
-      );
-      // Revertida a exclusão, o rodapé volta ao valor do servidor.
+  const removeRow = useCallback(
+    (id: string) => {
+      const removed = tableRows.find((r) => r.id === id) ?? allRows.find((r) => r.id === id);
+      if (!removed) return;
+      patchTableRows((prevRows) => prevRows.filter((r) => r.id !== id));
+      patchAllRows((prevRows) => prevRows.filter((r) => r.id !== id));
+      // Referências a esta linha passam a exibir "linha removida".
+      invalidateRelatedRows([id]);
+      // Linha removida: o rodapé ("Calcular") recalcula.
       setDataRevision((r) => r + 1);
-    });
-  }
+      // Em erro, reinsere a linha na lista carregada (o wrapper não tem a lista).
+      void Promise.resolve(onDeleteRow(databaseId, id, removed)).catch(() => {
+        patchTableRows((prevRows) =>
+          prevRows.some((r) => r.id === id) ? prevRows : [...prevRows, removed],
+        );
+        patchAllRows((prevRows) =>
+          prevRows.some((r) => r.id === id) ? prevRows : [...prevRows, removed],
+        );
+        // Revertida a exclusão, o rodapé volta ao valor do servidor.
+        setDataRevision((r) => r + 1);
+      });
+    },
+    [tableRows, allRows, patchTableRows, patchAllRows, onDeleteRow, databaseId],
+  );
 
   /**
    * Exclui todas as linhas marcadas na gutter. Reaproveita `onDeleteRow` (uma
@@ -3069,6 +3354,18 @@ function DatabaseTable({
 
   function updatePageContent(rowId: string, content: string) {
     updateCell(rowId, PAGE_CONTENT_KEY, content);
+  }
+
+  function updatePageCover(rowId: string, url: string) {
+    updateCell(rowId, PAGE_COVER_KEY, url);
+  }
+
+  function updatePageCoverPosition(rowId: string, position: string) {
+    updateCell(rowId, PAGE_COVER_POSITION_KEY, position);
+  }
+
+  function updatePageIcon(rowId: string, icon: string) {
+    updateCell(rowId, PAGE_ICON_KEY, icon);
   }
 
   /** Cria e adiciona um novo modelo de página. */
@@ -3275,10 +3572,17 @@ function DatabaseTable({
       const options = optionsForColumn(column);
       const current = options.find((o) => o.id === value) ?? null;
       const cellKey = `${row.id}:${column.id}`;
+      /**
+       * O painel da célula (com `preview`/`visibleOptions`) só existe quando a
+       * célula está aberta. Calcular essas listas só nesse caso evita refiltrar
+       * as opções de **todas** as células select/status visíveis a cada tecla
+       * digitada em uma única célula aberta.
+       */
+      const isOpen = openCell === cellKey;
       /** Prévia da opção sendo digitada (mostrada no rodapé do popover). */
-      const preview = cellOptionPreview(column);
+      const preview = isOpen ? cellOptionPreview(column) : null;
       /** Opções filtradas pelo texto digitado no campo da célula. */
-      const query = newOptionText.trim().toLowerCase();
+      const query = isOpen ? newOptionText.trim().toLowerCase() : "";
       const visibleOptions = query
         ? options.filter((o) => o.label.toLowerCase().includes(query))
         : options;
@@ -3457,10 +3761,16 @@ function DatabaseTable({
       const options = optionsForColumn(column);
       const list = Array.isArray(value) ? value : [];
       const cellKey = `${row.id}:${column.id}`;
+      /**
+       * O painel da célula (com `preview`/`visibleOptions`) só existe quando a
+       * célula está aberta. Calcular essas listas só nesse caso evita refiltrar
+       * as opções de **todas** as células multi_select visíveis a cada tecla.
+       */
+      const isOpen = openCell === cellKey;
       /** Prévia da opção sendo digitada (mostrada no rodapé do popover). */
-      const preview = cellOptionPreview(column);
+      const preview = isOpen ? cellOptionPreview(column) : null;
       /** Opções filtradas pelo texto digitado no campo da célula. */
-      const query = newOptionText.trim().toLowerCase();
+      const query = isOpen ? newOptionText.trim().toLowerCase() : "";
       const visibleOptions = query
         ? options.filter((o) => o.label.toLowerCase().includes(query))
         : options;
@@ -4015,20 +4325,23 @@ function DatabaseTable({
   }, [openRowPage, tableRows, allRows]);
 
   /** Título do card do Kanban: primeira coluna de texto/pessoa (senão "Sem título"). */
-  function cardTitle(row: DbRow): string {
-    const titleColumn = titleColumnOf(columns);
-    if (!titleColumn) return "Sem título";
-    const value = cellOf(row, titleColumn.id);
-    const text = Array.isArray(value) ? value.join(", ") : value;
-    return text.trim() || "Sem título";
-  }
+  const cardTitle = useCallback(
+    (row: DbRow): string => {
+      const titleColumn = titleColumnOf(columns);
+      if (!titleColumn) return "Sem título";
+      const value = cellOf(row, titleColumn.id);
+      const text = Array.isArray(value) ? value.join(", ") : value;
+      return text.trim() || "Sem título";
+    },
+    [columns],
+  );
 
   /**
    * Renderiza, em modo leitura, o valor de uma propriedade para o rodapé do
    * card do Kanban (chips para select/status/multi_select, data formatada,
    * texto simples para os demais). Retorna `null` quando a célula está vazia.
    */
-  function renderCardProperty(row: DbRow, column: Column) {
+  const renderCardProperty = useCallback((row: DbRow, column: Column) => {
     const value = cellOf(row, column.id);
     if (value === "" || (Array.isArray(value) && value.length === 0)) return null;
     // Relação e rollup não são exibidos no card do Kanban (não são categoria
@@ -4090,7 +4403,25 @@ function DatabaseTable({
       );
     }
     return <span className="text-xs text-muted-foreground">{text}</span>;
-  }
+  }, []);
+
+  /** Abre a página do item a partir de um card do Kanban (callback estável). */
+  const handleKanbanOpenRow = useCallback(
+    (rowId: string) => setOpenRowPage(rowId),
+    [],
+  );
+  /** Exclui um item a partir de um card do Kanban (callback estável). */
+  const handleKanbanDeleteRow = useCallback(
+    (rowId: string) => removeRow(rowId),
+    [removeRow],
+  );
+  /** Cria um card já com o valor de agrupamento da coluna do Kanban. */
+  const handleKanbanAddCard = useCallback(
+    (columnId: string, value: CellValue) => {
+      void addRow({ [columnId]: value });
+    },
+    [addRow],
+  );
 
   return (
     <>
@@ -4850,19 +5181,21 @@ function DatabaseTable({
                         left: filterChipPos.left,
                       }}
                     >
-                      {/* Cabeçalho: nome da propriedade + seletor de operador. */}
+                      {/* Cabeçalho: nome + seletor de operador (juntos, à
+                          esquerda) e o menu "⋯" (à direita). */}
                       <div className="relative flex items-center gap-1 border-b px-1 pb-1">
-                        <span className="min-w-0 flex-1 truncate px-1 text-xs font-medium text-muted-foreground">
+                        <span className="min-w-0 truncate px-1 text-xs font-medium text-muted-foreground">
                           {column.name}
                         </span>
                         <button
                           type="button"
                           data-filter-operator-trigger
-                          onClick={() =>
+                          onClick={() => {
                             setFilterOperatorChipId((cur) =>
                               cur === id ? null : id,
-                            )
-                          }
+                            );
+                            setFilterChipMenuId(null);
+                          }}
                           aria-haspopup="menu"
                           aria-expanded={filterOperatorChipId === id}
                           className="flex flex-none items-center gap-1 rounded px-1.5 py-1 text-xs text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -4901,6 +5234,58 @@ function DatabaseTable({
                                 ) : null}
                               </button>
                             ))}
+                          </div>
+                        ) : null}
+
+                        {/* Menu "⋯" do filtro: à direita do popover. */}
+                        <button
+                          type="button"
+                          data-filter-chip-menu-trigger
+                          onClick={() => {
+                            setFilterChipMenuId((cur) => (cur === id ? null : id));
+                            setFilterOperatorChipId(null);
+                          }}
+                          aria-haspopup="menu"
+                          aria-expanded={filterChipMenuId === id}
+                          aria-label={`Opções do filtro de ${column.name}`}
+                          title="Opções do filtro"
+                          className="ml-auto flex h-6 w-6 flex-none items-center justify-center rounded text-muted-foreground hover:bg-accent hover:text-foreground"
+                        >
+                          <EllipsisVertical className="h-3.5 w-3.5" />
+                        </button>
+                        {filterChipMenuId === id ? (
+                          <div
+                            data-filter-chip-menu
+                            role="menu"
+                            className="absolute right-0 top-full z-50 mt-1 w-40 rounded-md border bg-popover p-1 shadow-md"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                // Remove o filtro desta propriedade e limpa os
+                                // valores/operador associados.
+                                setFilterColumnIds((prev) =>
+                                  prev.filter((columnId) => columnId !== id),
+                                );
+                                setFilterValues((v) => {
+                                  const next = { ...v };
+                                  delete next[id];
+                                  return next;
+                                });
+                                setFilterOperators((prev) => {
+                                  const next = { ...prev };
+                                  delete next[id];
+                                  return next;
+                                });
+                                setFilterChipId(null);
+                                setFilterChipMenuId(null);
+                              }}
+                              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-destructive hover:bg-destructive/10"
+                            >
+                              <Trash2 className="h-3.5 w-3.5 flex-none" />
+                              Excluir filtro
+                            </button>
                           </div>
                         ) : null}
                       </div>
@@ -5076,6 +5461,7 @@ function DatabaseTable({
         <div
           ref={tableScrollRef}
           className="min-h-0 flex-1 overflow-auto"
+          onScroll={handleTableScroll}
         >
         {/* Tabela */}
         {/* Coluna flex com altura mínima da área visível: a tabela cresce e o
@@ -6202,11 +6588,9 @@ function DatabaseTable({
           rows={filtered}
           groupColumn={kanbanColumn}
           canGroup={kanbanColumns.length > 0}
-          onOpenRow={(rowId) => setOpenRowPage(rowId)}
-          onDeleteRow={(rowId) => removeRow(rowId)}
-          onAddCard={(columnId, value) => {
-            void addRow({ [columnId]: value });
-          }}
+          onOpenRow={handleKanbanOpenRow}
+          onDeleteRow={handleKanbanDeleteRow}
+          onAddCard={handleKanbanAddCard}
           onMoveCard={moveCard}
           renderCardProperty={renderCardProperty}
           cardTitle={cardTitle}
@@ -6239,15 +6623,19 @@ function DatabaseTable({
             // No celular (`< md`) a página ocupa a tela toda: sem padding no
             // overlay, ignorando a preferência centralizada/à direita (que
             // continua valendo a partir de `md`).
-            "inset-0 z-50 flex bg-black/40 max-md:p-0",
+            "inset-0 z-50 flex max-md:p-0",
             // Como a página é aberta (preferência por database):
-            // `full` fica **dentro da área do conteúdo** (a sidebar e o cabeçalho
-            // do app continuam visíveis); `center` = painel flutuante no centro;
-            // `right` = painel ancorado à direita. Os dois últimos cobrem a tela.
-            pageLayout === "full" ? "absolute" : "fixed",
-            pageLayout === "full" && "items-stretch justify-stretch p-0",
-            pageLayout === "center" && "items-center justify-center p-4",
-            pageLayout === "right" && "items-stretch justify-end p-0",
+            // `full` e `center` ocupam **a área do conteúdo** (a sidebar e o
+            // cabeçalho do app continuam visíveis), sem overlay escuro — o
+            // `center` só difere por centralizar o CONTEÚDO (via `centered`).
+            // `right` também ancora na área abaixo da faixa de abas/barra de
+            // título (não cobre os botões minimizar/maximizar/fechar), com o
+            // painel flutuante à direita sobre um fundo escuro.
+            "absolute",
+            pageLayout === "right" ? "bg-black/40" : null,
+            pageLayout === "right"
+              ? "items-stretch justify-end p-0"
+              : "items-stretch justify-stretch p-0",
           )}
           onClick={() => setOpenRowPage(null)}
           role="presentation"
@@ -6258,20 +6646,40 @@ function DatabaseTable({
               // No celular os três layouts ficam iguais: painel de tela cheia,
               // sem largura máxima, cantos ou bordas.
               "max-md:max-w-none max-md:rounded-none max-md:border-0",
-              pageLayout === "full" && "rounded-none border-0",
-              pageLayout === "center" && "max-w-[60vw] rounded-lg",
+              // `full` e `center` ocupam a área toda (página cheia); o conteúdo
+              // do `center` é centralizado pelo próprio `RowPageContent`.
+              pageLayout !== "right" && "rounded-none border-0",
+              // `right` é um painel flutuante à direita com largura ajustável.
               pageLayout === "right" &&
-                "max-w-[44rem] rounded-none rounded-l-lg border-y-0 border-r-0",
+                "relative max-md:!w-full rounded-none border-y-0 border-r-0",
             )}
+            style={
+              pageLayout === "right" ? { width: rightPanelWidth } : undefined
+            }
             onClick={(e) => e.stopPropagation()}
             role="dialog"
             aria-modal="true"
           >
+            {pageLayout === "right" ? (
+              // Alça de redimensionamento na borda esquerda do painel (arrastar
+              // para a esquerda aumenta a largura). Oculta no celular.
+              <div
+                role="separator"
+                aria-label="Redimensionar painel da página"
+                aria-orientation="vertical"
+                onPointerDown={startRightPanelResize}
+                className="absolute inset-y-0 left-0 z-10 w-1.5 cursor-col-resize touch-none select-none max-md:hidden"
+              />
+            ) : null}
             <RowPageContent
               row={openRow}
               columns={columns}
+              centered={pageLayout === "center"}
               onClose={() => setOpenRowPage(null)}
               onChangeContent={updatePageContent}
+              onChangeCover={updatePageCover}
+              onChangeCoverPosition={updatePageCoverPosition}
+              onChangeIcon={updatePageIcon}
               onReorderColumns={(orderedIds) => {
                 setColumns((prev) => {
                   const byId = new Map(prev.map((c) => [c.id, c]));
@@ -6286,6 +6694,13 @@ function DatabaseTable({
               }}
               onUpdateColumn={updateColumn}
               onRemoveColumn={removeColumn}
+              onAddColumn={() => {
+                // Cria a propriedade e abre o editor dela no cabeçalho da tabela
+                // (que fica atrás do modal), fechando a página do item — mesmo
+                // fluxo do "Editar propriedade".
+                addColumn();
+                setOpenRowPage(null);
+              }}
               onEditColumn={(columnId) => {
                 // Fecha a página do item e abre o editor da propriedade no
                 // cabeçalho da tabela (que fica atrás do modal).
@@ -6370,7 +6785,7 @@ function DatabaseTable({
       />
     </>
   );
-}
+}, areDatabaseTablePropsEqual);
 
 /* PageTemplateDialog, SelectOptionsPopover e TableSettingsPopover foram
    extraídos para seus próprios arquivos (ver cabeçalho do módulo acima). */
@@ -6390,8 +6805,7 @@ export function DatabaseView({
   mobileNavOpen = false,
   onCloseMobileNav,
   isDesktop = false,
-  appView = "database",
-  onChangeAppView,
+  isWideViewport = false,
 }: {
   userName?: string;
   /** E-mail do usuário (perfil no topo da sidebar, no desktop). */
@@ -6402,12 +6816,17 @@ export function DatabaseView({
   mobileNavOpen?: boolean;
   /** Fecha a gaveta do celular ao navegar (repassada à `ProjectsSidebar`). */
   onCloseMobileNav?: () => void;
-  /** No desktop a sidebar ocupa a altura toda e hospeda o alternador. */
+  /**
+   * Shell Electron (faixa de título com o controle da sidebar). No navegador é
+   * sempre `false`, mesmo em telas largas.
+   */
   isDesktop?: boolean;
-  /** Área do app ativa (para o alternador no topo da sidebar). */
-  appView?: AppView;
-  /** Troca de área do app (para o alternador no topo da sidebar). */
-  onChangeAppView?: (view: AppView) => void;
+  /**
+   * Viewport larga (≥ breakpoint `md`): a navegação lateral aparece fixa e
+   * hospeda o logo/perfil no topo, em vez da gaveta off-canvas. Independente de
+   * `isDesktop` para funcionar também no navegador desktop.
+   */
+  isWideViewport?: boolean;
 }) {
   const [databases, setDatabases] = useState<DatabaseModel[]>([]);
   const [projects, setProjects] = useState<Project[]>([]);
@@ -6443,6 +6862,13 @@ export function DatabaseView({
     });
   }, []);
   /**
+   * Quando usar a **faixa de título** (40px) com o botão de minimizar a sidebar
+   * à esquerda e as abas dos databases ao lado: no shell Electron e também no
+   * navegador em tela larga. No navegador estreito (celular) usa-se a barra de
+   * abas normal abaixo do cabeçalho.
+   */
+  const useTitleStrip = isDesktop || isWideViewport;
+  /**
    * Flag: a navegação salva entre databases abertos (chips + database ativo) já
    * foi restaurada. Enquanto `false`, o auto-open do primeiro database fica
    * bloqueado para não sobrepor o estado salvo.
@@ -6468,13 +6894,12 @@ export function DatabaseView({
   const lastSavedOpenDatabasesRef = useRef<string | null>(null);
 
   // Projeto ativo no Workspace. `null` = tela de projetos; id = databases do projeto.
-  const activeProjectId = useCalendarStore((s) => s.activeProjectId);
-  const setActiveProjectId = useCalendarStore((s) => s.setActiveProjectId);
-  // Pedido pendente para a tela de database vindo da sidebar do calendário
-  // (ex.: "Adicionar database" com criação ou abertura de um existente).
-  const pendingDatabaseRequest = useCalendarStore((s) => s.pendingDatabaseRequest);
-  const consumeDatabaseRequest = useCalendarStore((s) => s.consumeDatabaseRequest);
-  const requestOpenDatabase = useCalendarStore((s) => s.requestOpenDatabase);
+  const activeProjectId = useAppStore((s) => s.activeProjectId);
+  const setActiveProjectId = useAppStore((s) => s.setActiveProjectId);
+  // Pedido pendente para a tela de database vindo da paleta de busca global.
+  const pendingDatabaseRequest = useAppStore((s) => s.pendingDatabaseRequest);
+  const consumeDatabaseRequest = useAppStore((s) => s.consumeDatabaseRequest);
+  const requestOpenDatabase = useAppStore((s) => s.requestOpenDatabase);
   /**
    * Foco pendente a aplicar na Tabela após abrir um database pela paleta de
    * busca global (aba/propriedade/item/modelos). Limpo depois de aplicado.
@@ -6482,13 +6907,6 @@ export function DatabaseView({
   const [focusRequest, setFocusRequest] = useState<DatabaseFocusRequest | null>(
     null,
   );
-  // Mantém a lista fixada na sidebar do calendário sincronizada com delete/rename.
-  // Um database só entra na sidebar se for adicionado pelo botão "Adicionar
-  // database" (na própria sidebar) — criar pela tela de database NÃO o fixa.
-  const sidebarDatabases = useCalendarStore((s) => s.sidebarDatabases);
-  const addSidebarDatabase = useCalendarStore((s) => s.addSidebarDatabase);
-  const updateSidebarDatabase = useCalendarStore((s) => s.updateSidebarDatabase);
-  const removeSidebarDatabase = useCalendarStore((s) => s.removeSidebarDatabase);
 
   const selected = useMemo(
     () => databases.find((d) => d.id === selectedId) ?? null,
@@ -6592,7 +7010,7 @@ export function DatabaseView({
   }, [selectedId]);
 
   // Restaura a navegação salva (chips + database aberto) assim que a lista
-  // carrega. Um pedido pendente da sidebar do calendário tem prioridade.
+  // carrega. Um pedido pendente da paleta de busca tem prioridade.
   useEffect(() => {
     if (loading || restoredOpenDatabases) return;
     setRestoredOpenDatabases(true);
@@ -6670,6 +7088,39 @@ export function DatabaseView({
   useEffect(() => {
     databasesRef.current = databases;
   }, [databases]);
+
+  /**
+   * Assinatura do que a Tabela consome de `allDatabases` para resolver
+   * relações/rollup: conjunto de `id`s, `linkedDatabaseId`, `name`/`icon`
+   * (usados ao exibir o database relacionado) e as colunas (com
+   * `relationDatabaseId`/`linkedDatabaseId`) — **sem** `rows`. Editar uma
+   * célula não muda esta assinatura.
+   */
+  const allDatabasesSignature = useMemo(
+    () =>
+      databases
+        .map(
+          (db) =>
+            `${db.id}|${db.linkedDatabaseId ?? ""}|${db.name}|${db.icon ?? ""}|${JSON.stringify(
+              db.columns,
+            )}`,
+        )
+        .join(";"),
+    [databases],
+  );
+
+  /**
+   * Lista estável passada como `allDatabases` à Tabela. Só muda de identidade
+   * quando `allDatabasesSignature` muda (relações/rollup), mantendo a lista
+   * completa (as relações continuam resolvendo). Renomear/mudar ícone, ou
+   * editar `rows`, preserva a referência — evitando invalidar os `useMemo`
+   * internos da Tabela (`databasesById`/`linkedDatabase`).
+   */
+  const allDatabasesForTable = useMemo(
+    () => databases,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allDatabasesSignature],
+  );
 
   /** Aplica um patch local a um database. */
   const patchDatabase = useCallback(
@@ -6782,12 +7233,11 @@ export function DatabaseView({
          */
         linkedDatabaseId?: string | null;
       },
-      pinToSidebar = false,
       projectId: string | null = activeProjectId,
     ) => {
       try {
-        // Sem projeto explícito (ex.: criação pela sidebar do calendário),
-        // garante o projeto padrão "Geral" para o database não ficar órfão.
+        // Sem projeto explícito garantido, usa o projeto padrão "Geral" para o
+        // database não ficar órfão.
         let targetProject = projectId;
         if (!targetProject) {
           targetProject = await ensureDefaultProject();
@@ -6825,60 +7275,49 @@ export function DatabaseView({
 
         setDatabases((prev) => [...prev, created]);
         setSelectedId(created.id);
-        // Só fixa na sidebar do calendário quando a criação partiu do botão
-        // "Adicionar database" da própria sidebar. Criar pela tela de database
-        // não deve injetar o item na sidebar do calendário.
-        if (pinToSidebar)
-          addSidebarDatabase({ id: created.id, name: created.name, icon: created.icon });
       } catch (err) {
         setError((err as Error).message || "Falha ao criar database");
       }
     },
-    [activeProjectId, addSidebarDatabase, setActiveProjectId],
+    [activeProjectId, setActiveProjectId],
   );
 
   /**
    * Cria um database **no projeto informado** (popover de databases do projeto
    * na sidebar): ativa o projeto e delega ao fluxo de criação existente, que já
-   * abre o database criado. Não fixa na sidebar do calendário.
+   * abre o database criado.
    */
   const handleCreateDatabase = useCallback(
     (projectId: string, input: NewDatabaseInput) => {
       setActiveProjectId(projectId);
-      void handleCreate(input, false, projectId);
+      void handleCreate(input, projectId);
     },
     [handleCreate, setActiveProjectId],
   );
 
-  // Atende o pedido disparado pela sidebar do calendário assim que a tela de
-  // database estiver pronta (lista inicial carregada): cria um novo database ou
-  // abre um existente, e limpa o pedido (evita repetir a cada render).
+  // Atende o pedido disparado pela paleta de busca global assim que a tela de
+  // database estiver pronta (lista inicial carregada): abre o database pedido e
+  // limpa o pedido (evita repetir a cada render).
   useEffect(() => {
     if (!pendingDatabaseRequest || loading) return;
     consumeDatabaseRequest();
-    if (pendingDatabaseRequest.type === "create") {
-      // Veio do botão "Adicionar database" da sidebar: fixa o novo database lá.
-      void handleCreate(undefined, true);
-    } else {
-      // Abre um database existente: garante que o Workspace aponte para o
-      // projeto ao qual ele pertence, para que a tela de databases o exiba.
-      const target = databases.find((d) => d.id === pendingDatabaseRequest.id);
-      if (target) setActiveProjectId(target.projectId);
-      setSelectedId(pendingDatabaseRequest.id);
-      // A paleta de busca pode pedir foco (aba/propriedade/item/modelos).
-      const { viewId, editColumnId, rowId, openTemplates } =
-        pendingDatabaseRequest;
-      setFocusRequest(
-        viewId || editColumnId || rowId || openTemplates
-          ? { viewId, editColumnId, rowId, openTemplates }
-          : null,
-      );
-    }
+    // Abre um database existente: garante que o Workspace aponte para o
+    // projeto ao qual ele pertence, para que a tela de databases o exiba.
+    const target = databases.find((d) => d.id === pendingDatabaseRequest.id);
+    if (target) setActiveProjectId(target.projectId);
+    setSelectedId(pendingDatabaseRequest.id);
+    // A paleta de busca pode pedir foco (aba/propriedade/item/modelos).
+    const { viewId, editColumnId, rowId, openTemplates } =
+      pendingDatabaseRequest;
+    setFocusRequest(
+      viewId || editColumnId || rowId || openTemplates
+        ? { viewId, editColumnId, rowId, openTemplates }
+        : null,
+    );
   }, [
     pendingDatabaseRequest,
     loading,
     consumeDatabaseRequest,
-    handleCreate,
     databases,
     setActiveProjectId,
   ]);
@@ -6899,13 +7338,11 @@ export function DatabaseView({
           }),
       );
       setSelectedId((current) => (current === id ? null : current));
-      removeSidebarDatabase(id);
-      // Remove da sidebar e da navegação (chips) as visões vinculadas que saíram.
+      // Remove da navegação (chips) as visões vinculadas que saíram.
       const removedIds = new Set<string>([id]);
       for (const d of databasesRef.current) {
         if (d.linkedDatabaseId === id) {
           removedIds.add(d.id);
-          removeSidebarDatabase(d.id);
         }
       }
       setOpenDatabaseIds((prev) =>
@@ -6919,7 +7356,7 @@ export function DatabaseView({
         await deleteDatabase(id);
       });
     },
-    [persist, removeSidebarDatabase],
+    [persist],
   );
 
   /* ----------------------------- Projetos ------------------------------ */
@@ -7097,6 +7534,26 @@ export function DatabaseView({
   );
 
   /**
+   * Renomeia um projeto (input do popover de opções da sidebar). Atualiza a
+   * lista local de forma otimista e persiste o novo nome; em caso de erro,
+   * recarrega o estado.
+   */
+  const handleRenameProject = useCallback(
+    (id: string, name: string) => {
+      const next = name.trim();
+      if (!next) return;
+      setProjects((prev) =>
+        prev.map((p) => (p.id === id ? { ...p, name: next } : p)),
+      );
+      void updateProjectName(id, next).catch((err) => {
+        setError((err as Error).message || "Falha ao renomear o projeto");
+        void reload();
+      });
+    },
+    [reload],
+  );
+
+  /**
    * Renomeia e/ou recolore uma categoria de projetos. A gravação acontece no
    * servidor e devolve a lista atualizada (com o novo nome propagado aos
    * projetos). Em caso de erro (ex.: nome duplicado), recarrega o estado.
@@ -7159,30 +7616,22 @@ export function DatabaseView({
   const handleRename = useCallback(
     (id: string, name: string) => {
       patchDatabase(id, { name });
-      // Renomear reflete na sidebar apenas se o database já estiver fixado lá.
-      // Nunca adiciona um database novo à sidebar por causa de um rename.
-      if (sidebarDatabases.some((d) => d.id === id)) {
-        const current = sidebarDatabases.find((d) => d.id === id);
-        updateSidebarDatabase({ id, name, icon: current?.icon });
-      }
       persist(() => updateDatabaseName(id, name));
     },
-    [patchDatabase, persist, sidebarDatabases, updateSidebarDatabase],
+    [patchDatabase, persist],
   );
 
-  /** Define (ou limpa) o ícone escolhido do database, refletindo na sidebar. */
+  /** Define (ou limpa) o ícone escolhido do database. */
   const handleUpdateIcon = useCallback(
     (id: string, icon: string | null) => {
       patchDatabase(id, { icon });
-      // Atualiza a sidebar apenas se o database já estiver fixado lá.
-      if (sidebarDatabases.some((d) => d.id === id)) {
-        const current = sidebarDatabases.find((d) => d.id === id);
-        if (current) updateSidebarDatabase({ ...current, icon });
-      }
       persist(() => updateDatabaseIcon(id, icon));
     },
-    [patchDatabase, persist, sidebarDatabases, updateSidebarDatabase],
+    [patchDatabase, persist],
   );
+
+  /** Limpa o foco pendente após a Tabela aplicá-lo (referência estável). */
+  const handleFocusApplied = useCallback(() => setFocusRequest(null), []);
 
   const handleUpdateColumns = useCallback(
     (id: string, columns: Column[]) => {
@@ -7199,7 +7648,7 @@ export function DatabaseView({
       afterRowId?: string | null,
       position?: number | null,
     ): Promise<DbRow | null> => {
-      const db = databases.find((d) => d.id === id);
+      const db = databasesRef.current.find((d) => d.id === id);
       if (!db) return null;
       const values = emptyValuesFor(db.columns);
       if (db.templates[0]) values[PAGE_CONTENT_KEY] = ensureHtml(db.templates[0].content);
@@ -7229,12 +7678,12 @@ export function DatabaseView({
         return null;
       }
     },
-    [databases, patchDatabase],
+    [patchDatabase],
   );
 
   const handleApplyTemplate = useCallback(
     (id: string, template: PageTemplate) => {
-      const db = databases.find((d) => d.id === id);
+      const db = databasesRef.current.find((d) => d.id === id);
       if (!db) return;
       const values = emptyValuesFor(db.columns);
       // Usa o nome do modelo como título (primeira coluna) quando for texto.
@@ -7249,7 +7698,7 @@ export function DatabaseView({
         patchDatabase(id, (d) => ({ rows: [...d.rows, row] }));
       });
     },
-    [databases, patchDatabase, persist],
+    [patchDatabase, persist],
   );
 
   const handleUpdateCell = useCallback(
@@ -7364,7 +7813,7 @@ export function DatabaseView({
       content: string,
       recurrence: Recurrence | null,
     ) => {
-      const db = databases.find((d) => d.id === databaseId);
+      const db = databasesRef.current.find((d) => d.id === databaseId);
       if (!db) return;
       persist(async () => {
         const tpl = await createTemplate(
@@ -7377,7 +7826,7 @@ export function DatabaseView({
         patchDatabase(databaseId, (d) => ({ templates: [...d.templates, tpl] }));
       });
     },
-    [databases, patchDatabase, persist],
+    [patchDatabase, persist],
   );
 
   const handleDeleteTemplate = useCallback(
@@ -7397,13 +7846,13 @@ export function DatabaseView({
    */
   const handleOpenDatabase = useCallback(
     (id: string) => {
-      const target = databases.find((d) => d.id === id);
+      const target = databasesRef.current.find((d) => d.id === id);
       if (target?.projectId) setActiveProjectId(target.projectId);
       setSelectedId(id);
       // Abrir/trocar de database fecha a gaveta do celular (revela a tabela).
       onCloseMobileNav?.();
     },
-    [databases, onCloseMobileNav, setActiveProjectId],
+    [onCloseMobileNav, setActiveProjectId],
   );
 
   /**
@@ -7448,7 +7897,7 @@ export function DatabaseView({
 
   /**
    * Sidebar de projetos compartilhada pelos ramos de render (todos exibem a
-   * mesma lista). No desktop ela hospeda o alternador Calendário/Workspace.
+   * mesma lista). No desktop ela hospeda o logo + perfil do usuário no topo.
    */
   const projectsSidebar = (
     <ProjectsSidebar
@@ -7467,21 +7916,23 @@ export function DatabaseView({
       onUpdateProject={handleUpdateProject}
       onUpdateCategory={handleUpdateCategory}
       onDeleteCategory={handleDeleteCategory}
+      onRenameProject={handleRenameProject}
       onDeleteProject={handleDeleteProject}
       mobileOpen={mobileNavOpen}
       onCloseMobile={onCloseMobileNav}
-      showAppSwitcher={isDesktop}
-      appView={appView}
-      onChangeAppView={onChangeAppView}
+      isDesktop={isWideViewport}
       userName={userName}
       userEmail={userEmail}
       userAvatar={userAvatar}
       collapsed={projectsSidebarCollapsed}
       onToggleCollapsed={toggleProjectsSidebar}
-      // No desktop o botão de minimizar vive na faixa de abas da barra de
-      // título (presente em todos os estados); o cabeçalho da sidebar o esconde
-      // para não duplicar. No celular ele permanece (fecha a gaveta).
-      hideMinimizeButton={isDesktop}
+      // Na faixa de título o botão de minimizar vive nela (presente em todos os
+      // estados); o cabeçalho da sidebar o esconde para não duplicar.
+      hideMinimizeButton={useTitleStrip}
+      // Com a faixa de título sempre há como reabrir a sidebar (botão à
+      // esquerda da faixa); sem ela (celular) a sidebar é a gaveta e nunca é
+      // ocultada por "minimizar".
+      allowCollapse={useTitleStrip}
     />
   );
 
@@ -7491,8 +7942,8 @@ export function DatabaseView({
    * em todos os estados do Workspace, para o controle da sidebar nunca sumir.
    */
   const titleStrip = (tabs?: ReactNode) => (
-    <div className="app-drag flex h-10 flex-none items-stretch justify-start gap-1 bg-background pl-2">
-      <div className="app-no-drag flex flex-none items-center">
+    <div className="app-drag flex h-10 flex-none items-stretch justify-start gap-0.5 bg-background pl-1">
+      <div className="app-no-drag flex flex-none items-center px-2">
         <button
           type="button"
           onClick={toggleProjectsSidebar}
@@ -7530,7 +7981,7 @@ export function DatabaseView({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {projectsSidebar}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {isDesktop ? titleStrip() : null}
+          {useTitleStrip ? titleStrip() : null}
           <WorkspaceEmptyState
             variant="no-projects"
             userName={userName}
@@ -7557,7 +8008,7 @@ export function DatabaseView({
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {projectsSidebar}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {isDesktop ? titleStrip() : null}
+          {useTitleStrip ? titleStrip() : null}
           {projectHasDatabases ? (
             <WorkspaceEmptyState
               variant="no-open-database"
@@ -7608,9 +8059,10 @@ export function DatabaseView({
           faixa de abas) é o que ancora a página do item em "Página inteira",
           mantendo a faixa de abas e a sidebar visíveis. */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
-        {isDesktop ? (
-          // App desktop: as abas dos databases abertos ficam na faixa da barra
-          // de título (40px), à direita do botão de minimizar a sidebar.
+        {useTitleStrip ? (
+          // Faixa de título (Electron e navegador em tela larga): botão de
+          // minimizar a sidebar à esquerda e as abas dos databases abertos ao
+          // lado, na mesma faixa de 40px.
           titleStrip(
             <div className="app-no-drag flex min-w-0 items-stretch">
               <OpenDatabaseBar
@@ -7637,7 +8089,7 @@ export function DatabaseView({
             database={tableDatabase ?? selected}
             viewId={selected.id}
             linkedDatabaseId={selected.linkedDatabaseId ?? null}
-            allDatabases={databases}
+            allDatabases={allDatabasesForTable}
             onRename={handleRename}
             onUpdateIcon={handleUpdateIcon}
             onUpdateColumns={handleUpdateColumns}
@@ -7654,7 +8106,7 @@ export function DatabaseView({
             onError={setError}
             onPatchDatabase={patchDatabase}
             focusRequest={focusRequest}
-            onFocusApplied={() => setFocusRequest(null)}
+            onFocusApplied={handleFocusApplied}
           />
         </div>
       </div>

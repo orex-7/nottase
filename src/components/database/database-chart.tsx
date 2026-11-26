@@ -1,4 +1,4 @@
-import { useMemo } from "react";
+import { memo, useMemo } from "react";
 import {
   ChartArea,
   ChartColumn,
@@ -232,7 +232,7 @@ interface ChartViewProps {
  * Configurações da tabela; categoria e valor são derivados das colunas. Usa
  * Recharts (SVG responsivo) para a renderização.
  */
-export function ChartView({ columns, rows, config }: ChartViewProps) {
+export const ChartView = memo(function ChartView({ columns, rows, config }: ChartViewProps) {
   /** Colunas que podem servir de categoria (select/status/checkbox/data). */
   const groupColumns = useMemo(() => chartGroupColumns(columns), [columns]);
   /** Colunas numéricas disponíveis para somar/média. */
@@ -284,7 +284,7 @@ export function ChartView({ columns, rows, config }: ChartViewProps) {
       </div>
     </div>
   );
-}
+});
 
 /**
  * Renderiza o gráfico escolhido (barras/linha/área/pizza/radar) com Recharts,

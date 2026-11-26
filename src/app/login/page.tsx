@@ -53,7 +53,7 @@ export default function LoginPage({
                 Nottase
               </h1>
               <p className="text-sm text-muted-foreground">
-                Entre com sua conta Google para acessar seus eventos.
+                Entre com sua conta Google para acessar seu workspace.
               </p>
             </div>
           </div>

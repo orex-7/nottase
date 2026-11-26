@@ -8,7 +8,7 @@ const inter = Inter({ subsets: ["latin"] });
 export const metadata: Metadata = {
   title: "Nottase",
   description:
-    "Calendário anual com visualização de 12 meses e gerenciamento de eventos.",
+    "Workspace estilo Notion: organize projetos em databases e veja os dados como tabela, kanban ou gráfico.",
   // Ícone da aba do navegador (arquivo em `public/`).
   icons: {
     icon: "/icone.png",

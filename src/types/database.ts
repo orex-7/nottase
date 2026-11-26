@@ -180,8 +180,7 @@ export interface Recurrence {
   endCount?: number;
   /**
    * Horário da ocorrência no formato `HH:mm` (opcional). Quando presente, os
-   * itens gerados automaticamente aparecem no calendário com horário — e não
-   * mais como evento de dia inteiro.
+   * itens gerados automaticamente registram o horário do item.
    */
   time?: string | null;
   /**
@@ -406,9 +405,25 @@ export interface ProjectCategory {
 export const PAGE_CONTENT_KEY = "__content";
 
 /**
+ * Chave reservada em `DbRow.values` que guarda a URL pública da imagem de capa
+ * da página do item (bucket `page-images`). String vazia/ausente = sem capa.
+ */
+export const PAGE_COVER_KEY = "__cover";
+
+/**
+ * Chave reservada em `DbRow.values` que guarda o ajuste vertical da imagem de
+ * capa (posição do `object-position` em %, de "0" a "100"; padrão "50").
+ */
+export const PAGE_COVER_POSITION_KEY = "__coverPos";
+
+/**
+ * Chave reservada em `DbRow.values` que guarda o ícone (nome lucide) da página
+ * do item. String vazia/ausente = ícone padrão (`FileText`).
+ */
+export const PAGE_ICON_KEY = "__icon";
+
+/**
  * Chave reservada em `DbRow.values` que guarda o horário (`HH:mm`) do item.
- * Quando presente, o evento derivado no calendário deixa de ser "dia inteiro"
- * e passa a ter horário de início/fim.
  */
 export const PAGE_TIME_KEY = "__time";
 

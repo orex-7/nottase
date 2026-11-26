@@ -1,33 +1,13 @@
 import {
-  CalendarDays,
-  CalendarRange,
+  BarChart3,
   Columns3,
   LayoutDashboard,
-  Palette,
   PenSquare,
   Search,
   ShieldCheck,
 } from "lucide-react";
 
 const FEATURES = [
-  {
-    icon: CalendarDays,
-    title: "Visão anual de 12 meses",
-    description:
-      "A grade completa do ano em um só olhar, com o dia de hoje e o dia selecionado destacados.",
-  },
-  {
-    icon: CalendarRange,
-    title: "Semana e mês",
-    description:
-      "Alterne entre a grade mensal e a semana estilo agenda, com eventos hora a hora.",
-  },
-  {
-    icon: Palette,
-    title: "Eventos do seu jeito",
-    description:
-      "Dia inteiro ou com horário de início e fim, com cores personalizadas por evento.",
-  },
   {
     icon: LayoutDashboard,
     title: "Workspace com projetos",
@@ -39,6 +19,12 @@ const FEATURES = [
     title: "Tabela e Kanban",
     description:
       "Visualize os mesmos dados como planilha ou quadro kanban, com arrastar e soltar.",
+  },
+  {
+    icon: BarChart3,
+    title: "Gráficos",
+    description:
+      "Transforme os dados em gráficos e acompanhe números e distribuições de relance.",
   },
   {
     icon: PenSquare,
@@ -67,15 +53,15 @@ export function FeatureGrid() {
       <div className="mx-auto max-w-6xl px-4 py-16 sm:px-6 lg:py-24">
         <div className="mx-auto max-w-2xl text-center">
           <h2 className="text-3xl font-semibold tracking-tight sm:text-4xl">
-            Tudo o que você precisa para planejar o ano
+            Tudo o que você precisa para organizar seus projetos
           </h2>
           <p className="mt-3 text-base text-muted-foreground">
-            Do calendário pessoal ao workspace de projetos — sem trocar de
-            ferramenta.
+            Um workspace completo para planejar, acompanhar e escrever — sem
+            trocar de ferramenta.
           </p>
         </div>
 
-        <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <div className="mt-12 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
           {FEATURES.map((feature) => {
             const Icon = feature.icon;
             return (

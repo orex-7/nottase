@@ -111,8 +111,8 @@ function newRowId(): string {
 /**
  * Busca todos os databases do usuário autenticado (metadados + colunas +
  * modelos). As **linhas não vêm aqui**: a Tabela pagina por cursor
- * (`fetchDatabaseRowsPage`) e Kanban/Gráfico/Calendário carregam o conjunto
- * completo sob demanda (`fetchAllDatabaseRows`). A RLS filtra por usuário.
+ * (`fetchDatabaseRowsPage`) e Kanban/Gráfico carregam o conjunto completo sob
+ * demanda (`fetchAllDatabaseRows`). A RLS filtra por usuário.
  */
 export async function fetchDatabases(): Promise<Database[]> {
   const supabase = createClient();
@@ -529,8 +529,8 @@ export function defaultColorForCategory(category: string): string {
 
 /**
  * Garante a existência do projeto padrão ("Geral") e retorna o seu id.
- * Usado quando um database precisa ser criado sem um projeto explícito (ex.:
- * criação a partir da sidebar do calendário), evitando databases "órfãos".
+ * Usado quando um database precisa ser criado sem um projeto explícito,
+ * evitando databases "órfãos".
  */
 export async function ensureDefaultProject(): Promise<string> {
   const supabase = createClient();
@@ -1149,7 +1149,7 @@ export async function searchDatabaseRows(
   }));
 }
 
-/** Busca uma única linha pelo id (usada pelo popover do calendário). */
+/** Busca uma única linha pelo id. */
 export async function fetchRowById(rowId: string): Promise<DbRow | null> {
   const supabase = createClient();
   const { data, error } = await supabase

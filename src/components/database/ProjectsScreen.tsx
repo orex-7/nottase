@@ -380,21 +380,37 @@ export function CategoryEditPopover({
  * cada linha da sidebar de projetos. Renderizado num portal com
  * `position: fixed`, ancorado ao botão e aberto **à direita** dele (ou à
  * esquerda, se não couber), no mesmo espírito dos demais popovers da sidebar.
- * Por enquanto expõe apenas a ação **Excluir projeto**.
+ * Contém um **input para renomear** o projeto (salvo no Enter/blur) e a ação
+ * **Excluir projeto**.
  */
 export function ProjectOptionsPopover({
   anchorEl,
   projectName,
+  onRename,
   onDelete,
   onClose,
 }: {
   anchorEl: HTMLElement;
   projectName: string;
+  onRename: (name: string) => void;
   onDelete: () => void;
   onClose: () => void;
 }) {
   /** Posição (viewport) do popover, calculada a partir do botão âncora. */
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  /** Nome em edição no input (sincroniza com `projectName` ao abrir/mudar). */
+  const [name, setName] = useState(projectName);
+
+  useEffect(() => {
+    setName(projectName);
+  }, [projectName]);
+
+  /** Grava o novo nome (se válido e diferente) e fecha o popover. */
+  const commitRename = () => {
+    const next = name.trim();
+    if (next && next !== projectName) onRename(next);
+    onClose();
+  };
 
   // Reposiciona o popover ao abrir: à direita do botão; se não couber, à
   // esquerda. Alinha o topo com o botão, mantendo-o dentro da viewport.
@@ -437,6 +453,25 @@ export function ProjectOptionsPopover({
         aria-label={`Opções do projeto ${projectName}`}
         onClick={(e) => e.stopPropagation()}
       >
+        <Input
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          onClick={(e) => e.stopPropagation()}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              commitRename();
+            }
+            if (e.key === "Escape") {
+              e.preventDefault();
+              setName(projectName);
+              onClose();
+            }
+          }}
+          className="mb-1 h-8"
+          aria-label={`Nome do projeto ${projectName}`}
+          placeholder="Nome do projeto"
+        />
         <button
           type="button"
           role="menuitem"

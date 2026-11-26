@@ -18,18 +18,18 @@ export function Hero() {
         <div className="flex flex-col items-start gap-6">
           <span className="inline-flex items-center gap-1.5 rounded-full border bg-card px-3 py-1 text-xs text-muted-foreground">
             <Sparkles className="h-3.5 w-3.5 text-primary" />
-            Calendário + workspace em um só lugar
+            Workspace completo em um só lugar
           </span>
 
           <h1 className="text-balance text-4xl font-semibold leading-tight tracking-tight sm:text-5xl">
-            Seu ano inteiro,
-            <span className="text-muted-foreground"> organizado em um só lugar</span>
+            Seus projetos,
+            <span className="text-muted-foreground"> organizados em um só lugar</span>
           </h1>
 
           <p className="max-w-xl text-pretty text-base leading-relaxed text-muted-foreground">
-            Veja os 12 meses de uma vez, planeje a semana hora a hora e organize
-            projetos em tabelas e quadros kanban — com páginas no estilo Notion.
-            Tudo privado: cada pessoa enxerga apenas os próprios dados.
+            Organize projetos em tabelas, quadros kanban e gráficos — com páginas
+            no estilo Notion para cada item. Tudo privado: cada pessoa enxerga
+            apenas os próprios dados.
           </p>
 
           <div className="flex flex-col gap-3 sm:flex-row sm:items-center">

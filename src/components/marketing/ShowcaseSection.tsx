@@ -67,25 +67,17 @@ function EditorMock() {
 
 const BLOCKS = [
   {
-    id: "calendario",
-    icon: LayoutDashboard,
-    title: "Calendário, semana e ano",
-    description:
-      "Alterne entre a visão de 12 meses e a semana hora a hora. Crie e edite eventos com duplo clique, escolha cores e marque dias inteiros ou horários.",
-    mock: <KanbanMock />,
-  },
-  {
     id: "workspace",
     icon: LayoutDashboard,
     title: "Um workspace no estilo Notion",
     description:
-      "Organize databases em projetos e veja os mesmos dados como tabela ou kanban. Arraste cards entre colunas e a nova ordem é salva automaticamente.",
-    mock: <EditorMock />,
+      "Organize databases em projetos e veja os mesmos dados como tabela, kanban ou gráfico. Arraste cards entre colunas e a nova ordem é salva automaticamente.",
+    mock: <KanbanMock />,
   },
 ];
 
 const FEATURED = {
-  id: "workspace",
+  id: "paginas",
   icon: PenSquare,
   title: "Páginas ricas para cada item",
   description:

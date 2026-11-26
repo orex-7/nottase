@@ -1,7 +1,7 @@
 import { Extension } from "@tiptap/core";
 import { TableCell, TableHeader } from "@tiptap/extension-table";
 import type { Editor } from "@tiptap/react";
-import { Plugin } from "@tiptap/pm/state";
+import { Plugin, TextSelection } from "@tiptap/pm/state";
 import { TableMap } from "@tiptap/pm/tables";
 
 /**
@@ -82,8 +82,11 @@ function gridToPos(
   try {
     const map = TableMap.get(table);
     if (row < 0 || row >= map.height || col < 0 || col >= map.width) return null;
-    // `positionAt` devolve a posição relativa ao INÍCIO do nó da tabela.
-    return tablePos + map.positionAt(row, col, table);
+    // `positionAt` devolve a posição relativa ao INÍCIO DO CONTEÚDO da tabela
+    // (logo após o token de abertura), então somamos `tablePos + 1` para obter a
+    // posição real da célula. (Antes faltava esse `+1`, o que posicionava a
+    // seleção na linha — `tableRow` — em vez da célula.)
+    return tablePos + 1 + map.positionAt(row, col, table);
   } catch {
     return null;
   }
@@ -114,8 +117,11 @@ export function setCursorAtGridCell(
   const pos = gridToPos(table, row, col, tablePos);
   if (pos == null) return false;
 
-  // `pos + 1` entra na célula (o conteúdo começa logo após o token da célula).
-  editor.chain().focus().setTextSelection(pos + 1).run();
+  // `pos` é a posição da célula; resolvemos a posição de texto mais próxima
+  // (dentro do parágrafo da célula) para uma `TextSelection` válida.
+  const $pos = editor.state.doc.resolve(pos);
+  const textSel = TextSelection.near($pos, 1);
+  editor.chain().focus().setTextSelection(textSel.from).run();
   return true;
 }
 

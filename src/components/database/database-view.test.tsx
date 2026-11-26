@@ -72,7 +72,7 @@ import {
   updateRowCell,
 } from "@/lib/database";
 import { runAutoTemplates } from "@/lib/database-recurrence";
-import { useCalendarStore } from "@/store/useCalendarStore";
+import { useAppStore } from "@/store/useAppStore";
 import type { Column, Database, Project } from "@/types/database";
 
 import { OPTION_COLORS } from "./database-fields";
@@ -182,7 +182,7 @@ describe("DatabaseView — estado vazio", () => {
     updateRowCellMock.mockReset().mockResolvedValue(undefined);
     deleteRowMock.mockReset().mockResolvedValue(undefined);
     // O store é um singleton: limpa o projeto ativo entre os testes.
-    useCalendarStore.setState({ activeProjectId: null });
+    useAppStore.setState({ activeProjectId: null });
     // Visualizações salvas (localStorage) não vazam de um teste para o outro.
     window.localStorage.removeItem("calendar:dbViews:db1");
   });
@@ -455,14 +455,23 @@ describe("DatabaseView — estado vazio", () => {
   });
 
   it("mostra o 'Calcular' também em colunas não numéricas (só contagens)", async () => {
+    // Coluna de texto que NÃO é o título (o título é a primeira coluna de texto
+    // e não oferece "Calcular", como no "esconde alterar tipo" acima).
+    const TEXT_DATABASE: Database = {
+      ...DATABASE,
+      columns: [
+        { id: "name", name: "Nome", type: "text" },
+        { id: "desc", name: "Descrição", type: "text" },
+      ],
+    };
     fetchProjectsMock.mockResolvedValue([PROJECT]);
-    fetchDatabasesMock.mockResolvedValue([DATABASE]);
+    fetchDatabasesMock.mockResolvedValue([TEXT_DATABASE]);
 
     render(<DatabaseView userName="Ana" />);
 
-    // A coluna "Nome" é texto: o "Calcular" aparece em qualquer coluna e só
+    // A coluna "Descrição" é texto: o "Calcular" aparece em qualquer coluna e só
     // oferece contagens/porcentagens (sem "Soma").
-    fireEvent.click(await screen.findByRole("button", { name: "Nome" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Descrição" }));
     fireEvent.click(screen.getByRole("button", { name: /Calcular/ }));
 
     expect(
@@ -794,8 +803,10 @@ describe("DatabaseView — estado vazio", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Abrir página" }));
 
     const dialog = await screen.findByRole("dialog");
-    expect(dialog.className).toContain("max-w-[60vw]");
-    expect(dialog.className).toContain("rounded-lg");
+    // "Centralizado" = PÁGINA cheia (ocupa a área toda, sem cantos arredondados
+    // — não é popover) com o CONTEÚDO centralizado (largura máxima).
+    expect(dialog.className).toContain("rounded-none");
+    expect(dialog.querySelector(".max-w-4xl")).not.toBeNull();
   });
 
   it("abre a página inteira quando essa é a preferência salva", async () => {

@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 
-import { UserMenu } from "@/components/calendar/UserMenu";
+import { UserMenu } from "@/components/layout/UserMenu";
 
 /**
  * Imagem da marca (wordmark "Nottase"). Substitua `public/logo.png` pela sua
@@ -22,7 +22,7 @@ interface SidebarTopBarProps {
 
 /**
  * Linha do topo da sidebar no desktop: o logo do app à esquerda e o botão de
- * perfil à direita. Fica acima do alternador Calendário/Workspace.
+ * perfil à direita.
  */
 export function SidebarTopBar({
   userName,

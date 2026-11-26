@@ -41,7 +41,7 @@ import {
 } from "lucide-react";
 import Image from "@tiptap/extension-image";
 import { Extension } from "@tiptap/core";
-import { NodeSelection, Plugin } from "@tiptap/pm/state";
+import { NodeSelection, Plugin, TextSelection } from "@tiptap/pm/state";
 import { TableMap } from "@tiptap/pm/tables";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
 import CodeBlockLowlight from "@tiptap/extension-code-block-lowlight";
@@ -50,6 +50,7 @@ import { TableKit } from "@tiptap/extension-table";
 import TaskItem from "@tiptap/extension-task-item";
 import TaskList from "@tiptap/extension-task-list";
 import { EditorContent, useEditor } from "@tiptap/react";
+import type { Editor } from "@tiptap/react";
 import { BubbleMenu } from "@tiptap/react/menus";
 import StarterKit from "@tiptap/starter-kit";
 import { common, createLowlight } from "lowlight";
@@ -67,6 +68,12 @@ import {
   setCursorAtGridCell,
   type CellAlignment,
 } from "@/lib/editor-table";
+import {
+  BlockColumn,
+  BlockColumns,
+  BlockColumnsCleanup,
+  placeBlocksSideBySide,
+} from "@/lib/editor-columns";
 
 /** Atraso (ms) do autosave após a última alteração. */
 const AUTOSAVE_DELAY = 500;
@@ -115,6 +122,28 @@ const codeLanguageLabel = (value: string): string =>
  * `CodeBlockLowlight` para colorir o bloco de código conforme a linguagem.
  */
 const lowlight = createLowlight(common);
+
+/**
+ * Opções e regra de visibilidade do `BubbleMenu`, definidas como CONSTANTES de
+ * módulo (estáveis). Passá-las inline fazia o efeito interno do `BubbleMenu`
+ * reexecutar a cada render e chamar `setState` em loop ("Maximum update depth
+ * exceeded").
+ */
+const BUBBLE_MENU_OPTIONS = { placement: "top" as const, offset: 8 };
+const bubbleMenuShouldShow = ({
+  editor: ed,
+  from,
+  to,
+}: {
+  editor: Editor;
+  from: number;
+  to: number;
+}): boolean =>
+  ed.isEditable &&
+  from !== to &&
+  !ed.isActive("codeBlock") &&
+  // Não mostrar sobre uma imagem selecionada (tem menu próprio).
+  !(ed.state.selection instanceof NodeSelection);
 
 /** Tamanho (px) do quadradinho da alça de linha/coluna da tabela. */
 const TABLE_HANDLE_SIZE = 22;
@@ -190,12 +219,35 @@ interface TableHandle {
   width?: number;
   /** Altura (px) da linha — usado pela barrinha de destaque à esquerda. */
   height?: number;
+  /**
+   * Se a alça está dentro da área VISÍVEL da tabela (`.tableWrapper`). Colunas
+   * roladas para fora da área visível não devem exibir barrinha/alça.
+   */
+  visible?: boolean;
 }
 
 /** Alça cujo popover está aberto (com a posição já resolvida). */
 interface TableHandleMenuState extends TableHandle {
   /** Se o menu pertence a uma linha ou a uma coluna. */
   kind: "row" | "col";
+}
+
+/**
+ * Resultado da resolução do alvo de soltura de um bloco arrastado: a posição
+ * ProseMirror do bloco alvo e o modo de soltura (`"above"` empilha antes do
+ * bloco; `"side"` posiciona o bloco ao lado, formando colunas). `over === null`
+ * indica soltar no fim do documento (sempre no modo `"above"`).
+ */
+interface BlockDropTarget {
+  over: number | null;
+  mode: "above" | "side";
+  side: "left" | "right";
+  /**
+   * Quando o alvo é um `blockColumns`, índice da coluna sob o ponteiro (para
+   * inserir a nova coluna imediatamente à esquerda/direita dela). Ausente quando
+   * não há coluna específica (insere nas bordas do container).
+   */
+  columnIndex?: number | null;
 }
 
 /**
@@ -209,19 +261,158 @@ const IMAGE_MENU_INSET = 8;
  * gutter criado por `.tiptap-content { padding-left }`, de modo que o botão
  * apareça na margem — sem sobrepor o texto da linha.
  */
-const PLUS_GUTTER_LEFT = 4;
+const PLUS_GUTTER_LEFT = 0;
+
+/**
+ * Distância (px) da borda esquerda até a alça de arraste de bloco, posicionada
+ * logo à DIREITA do botão "+" (largura 20px + folga de 4px). Os dois botões
+ * ficam dentro do gutter de 48px do `.tiptap-content`, sem sobrepor o texto.
+ */
+const BLOCK_HANDLE_LEFT = 24;
 
 /**
  * Distância (px) da borda esquerda do container até o início do conteúdo da
- * página. Corresponde ao `padding-left: 2.25rem` (36px) de `.tiptap-content`,
+ * página. Corresponde ao `padding-left: 3rem` (48px) de `.tiptap-content`,
  * usado para alinhar o popover de inserção à margem do texto.
  */
-const CONTENT_LEFT = 36;
+const CONTENT_LEFT = 48;
 
 /** Dimensões padrão da tabela inserida pelo popover do "+". */
 const TABLE_DEFAULT_ROWS = 3;
 const TABLE_DEFAULT_COLS = 3;
 const TABLE_DEFAULT_HEADER = true;
+
+/**
+ * Descobre a posição do bloco ao qual o "+" e a alça de arraste se ancoram, a
+ * partir da posição resolvida do cursor (`$from`).
+ *
+ * Fora de um layout lado a lado, é o bloco de nível superior sob o cursor. Em um
+ * layout lado a lado (`blockColumns > blockColumn > block`), é o bloco DENTRO da
+ * coluna onde está o cursor — de modo que os botões fiquem no topo da coluna de
+ * conteúdo, e não no topo da linha inteira.
+ *
+ * Devolve `null` quando não há um bloco adequado (ex.: cursor no meio de uma
+ * coluna vazia sem bloco interno).
+ */
+function resolveHandleBlockPos(
+  $from: import("@tiptap/pm/model").ResolvedPos,
+): number | null {
+  // Procura o nó cujo pai é uma coluna (`blockColumn`) e cujo avô é o container
+  // de colunas (`blockColumns`): é o bloco interno que ancora os botões.
+  for (let depth = $from.depth; depth >= 1; depth -= 1) {
+    const parent = $from.node(depth - 1);
+    if (parent.type.name === "blockColumn") {
+      return $from.before(depth);
+    }
+  }
+  // Fora de colunas: bloco de nível superior.
+  if ($from.depth >= 1) {
+    const node = $from.node(1);
+    // Se o bloco de topo é o container de colunas mas não achamos um filho de
+    // coluna (ex.: cursor no gap), não ancora em nada.
+    if (node.type.name === "blockColumns") return null;
+    return $from.before(1);
+  }
+  return null;
+}
+
+/**
+ * Descobre o container dos IRMÃOS de um bloco de nível `from`, para resolver o
+ * alvo de soltura relativo a eles. Fora de colunas, o container é o próprio
+ * documento (`start = 0`); dentro de uma coluna (`blockColumn`), é essa coluna
+ * (com o `start` já descontando a posição do início do conteúdo da coluna).
+ */
+function draggedSiblingsContainer(
+  editor: Editor,
+  from: number,
+): { node: import("@tiptap/pm/model").Node; start: number } {
+  const doc = editor.state.doc;
+  const $pos = doc.resolve(from);
+  // Pai imediato do bloco na posição `from`.
+  const parent = $pos.parent;
+  if (parent.type.name === "blockColumn") {
+    return { node: parent, start: $pos.start() };
+  }
+  return { node: doc, start: 0 };
+}
+
+/**
+ * Retângulo horizontal usado para decidir entre soltar LADO a LADO ou
+ * EMPILHAR um bloco. Para a maioria dos blocos é o próprio elemento; porém, o
+ * `ResizableNodeView` do TipTap (imagens) envolve o conteúdo num container
+ * `[data-resize-container]` de LARGURA TOTAL com a imagem centralizada — usar a
+ * largura desse container faria o meio da PÁGINA (e não o meio da IMAGEM)
+ * definir a faixa central, de modo que soltar sobre a imagem empilhava em vez
+ * de posicionar ao lado. Por isso, quando o bloco é um container de
+ * redimensionamento, usamos o retângulo do conteúdo (`[data-resize-wrapper]`).
+ */
+export function horizontalDropRect(el: HTMLElement): {
+  left: number;
+  right: number;
+  width: number;
+} {
+  const target = el.matches("[data-resize-container]")
+    ? (el.querySelector<HTMLElement>("[data-resize-wrapper]") ?? el)
+    : el;
+  const r = target.getBoundingClientRect();
+  return { left: r.left, right: r.right, width: r.width };
+}
+
+/**
+ * Repara o layout lado a lado após mover/remover um bloco: repõe um parágrafo
+ * em colunas vazias (o schema exige `block+`) e desfaz containers de colunas
+ * que ficaram com menos de 2 colunas (um layout lado a lado precisa de 2+).
+ * Percorre as posições de trás para frente para que as substituições não
+ * invalidem as posições ainda não visitadas.
+ */
+function cleanupEmptyColumns(
+  tr: import("@tiptap/pm/state").Transaction,
+  nodes: import("@tiptap/pm/model").Schema["nodes"],
+): void {
+  // Coleta os containers de colunas com suas posições atuais.
+  type ContainerInfo = {
+    pos: number;
+    node: import("@tiptap/pm/model").Node;
+  };
+  const containers: ContainerInfo[] = [];
+  tr.doc.descendants((node, pos) => {
+    if (node.type.name === "blockColumns") {
+      containers.push({ pos, node });
+      return false;
+    }
+    return true;
+  });
+  // De trás para frente: alterações em posições maiores não deslocam as menores.
+  for (let i = containers.length - 1; i >= 0; i -= 1) {
+    const { pos, node } = containers[i];
+    if (node.childCount < 2) {
+      // Menos de 2 colunas: desfaz o container. O conteúdo das colunas é
+      // movido para FORA (os blocos internos, não as próprias colunas — estas
+      // não são válidas fora de um `blockColumns`).
+      const innerBlocks: import("@tiptap/pm/model").Node[] = [];
+      node.forEach((col) => {
+        if (col.type.name === "blockColumn") {
+          col.forEach((block) => innerBlocks.push(block));
+        }
+      });
+      const replacement: import("@tiptap/pm/model").Node[] =
+        innerBlocks.length > 0 ? innerBlocks : [nodes.paragraph.create()];
+      tr.replaceWith(pos, pos + node.nodeSize, replacement);
+      continue;
+    }
+    // Repõe parágrafos em colunas vazias (de trás para frente).
+    for (let c = node.childCount - 1; c >= 0; c -= 1) {
+      const col = node.child(c);
+      if (col.type.name === "blockColumn" && col.childCount === 0) {
+        const colPos = pos + 1;
+        let offset = 0;
+        for (let k = 0; k < c; k += 1) offset += node.child(k).nodeSize;
+        const insertPos = colPos + offset + 1;
+        tr.insert(insertPos, nodes.paragraph.create());
+      }
+    }
+  }
+}
 
 interface PageEditorProps {
   /** Valor HTML atual (fonte da verdade externa). */
@@ -267,6 +458,67 @@ export function PageEditor({
   const [plusPos, setPlusPos] = useState<{ top: number; left: number } | null>(
     null,
   );
+  /**
+   * Alça de arraste do bloco atual (à direita do "+"). `pos` é a posição
+   * ProseMirror do bloco ao qual a alça se ancora (nível superior, ou o bloco
+   * dentro de uma coluna); `top` é a posição visual (relativa ao container);
+   * `left` é a borda ESQUERDA do bloco (relativa ao container), usada para
+   * alinhar os botões ao conteúdo quando ele está dentro de uma coluna.
+   * `null` = sem alça visível.
+   */
+  const [blockHandle, setBlockHandle] = useState<{
+    pos: number;
+    top: number;
+    left: number;
+  } | null>(null);
+  /**
+   * Arraste de bloco em andamento (reordenar blocos de nível superior). `from`
+   * é a posição de origem; `over` é o bloco alvo sob o ponteiro (null = fim);
+   * `mode` é `"side"` para posicionar o bloco AO LADO do alvo (layout lado a
+   * lado) ou `"above"` no empilhamento normal (acima/abaixo). `side` indica a
+   * borda (`"left"`/`"right"`) preferida no modo lado a lado. `left` é a borda
+   * esquerda do bloco de origem (para alinhar os indicadores à mesma coluna).
+   */
+  const [blockDrag, setBlockDrag] = useState<{
+    from: number;
+    over: number | null;
+    mode: "above" | "side";
+    side: "left" | "right";
+    left: number;
+    /** Índice da coluna alvo quando o alvo é um `blockColumns` (ver acima). */
+    columnIndex?: number | null;
+  } | null>(null);
+  /** Posição (top) da linha indicadora de soltura do bloco, relativa ao container. */
+  const [blockDropTop, setBlockDropTop] = useState<number | null>(null);
+  /** Posição (top/left) da barra indicadora LATERAL (layout lado a lado). */
+  const [blockDropSide, setBlockDropSide] = useState<{
+    top: number;
+    height: number;
+    left: number;
+  } | null>(null);
+  /** Espelho de `blockDrag` para leitura em callbacks nativos sem stale closure. */
+  const blockDragRef = useRef<{
+    from: number;
+    over: number | null;
+    mode: "above" | "side";
+    side: "left" | "right";
+    left: number;
+    columnIndex?: number | null;
+  } | null>(null);
+  useEffect(() => {
+    blockDragRef.current = blockDrag;
+  }, [blockDrag]);
+  /** `true` quando há um arraste de bloco em andamento (leitura rápida). */
+  const blockDragActiveRef = useRef(false);
+  useEffect(() => {
+    blockDragActiveRef.current = blockDrag !== null;
+  }, [blockDrag]);
+  /**
+   * `true` entre o `pointerdown` na alça e o fim do arraste. Mantém a alça (e o
+   * "+") visíveis mesmo que o editor perca o foco ao pressionar — caso contrário
+   * o `blur` zeraria a alça e o `dragstart` nunca dispararia.
+   */
+  const handlePressedRef = useRef(false);
   /** Indica se o popover de inserção (aberto pelo "+") está visível. */
   const [menuOpen, setMenuOpen] = useState(false);
   /** Container do popover de inserção (usado para decidir abrir p/ cima). */
@@ -359,6 +611,8 @@ export function PageEditor({
   } | null>(null);
   /** Mouse sobre a faixa do botão "inserir linha". */
   const [insertRowHover, setInsertRowHover] = useState(false);
+  /** Tabela sob o mouse (hover). Alvo das alças/botões mesmo sem foco. */
+  const hoveredTableElRef = useRef<HTMLTableElement | null>(null);
   /**
    * Alça que está sendo ARRASTADA (para reordenar linhas/colunas). Guarda a
    * origem (`kind` + `index`) e o índice alvo sob o cursor.
@@ -412,6 +666,9 @@ export function PageEditor({
         // Desativa o `codeBlock` padrão: usamos o `CodeBlockLowlight` (abaixo),
         // que adiciona coloração de sintaxe (highlight.js) por linguagem.
         codeBlock: false,
+        // Desativa o cursor de soltura nativo (desenharia uma SEGUNDA linha
+        // durante o arraste de bloco). Usamos a nossa própria linha indicadora.
+        dropcursor: false,
       }),
       // Bloco de código com syntax highlighting (lowlight/highlight.js).
       CodeBlockLowlight.configure({ lowlight }),
@@ -455,6 +712,11 @@ export function PageEditor({
       // Reordenação de linhas/colunas (arraste das alças) e colar CSV/TSV.
       TableReorder,
       PasteTable,
+      // Layout lado a lado (imagem ao lado de imagem/conteúdo).
+      BlockColumns,
+      BlockColumn,
+      // Remove a coluna esvaziada quando seu conteúdo é excluído.
+      BlockColumnsCleanup,
       Placeholder.configure({
         placeholder: placeholder ?? "Clique aqui para começar a escrever...",
       }),
@@ -513,25 +775,81 @@ export function PageEditor({
     const ed = editor;
     const container = containerRef.current;
     if (!ed || !container || !ed.isFocused || ed.isActive("codeBlock")) {
-      // Não reposiciona (nem esconde) enquanto o popover está aberto: o editor
-      // perde o foco ao clicar no popover, e se zerássemos aqui o popover seria
-      // desmontado antes da ação (ex.: abrir o seletor de arquivos).
-      if (menuOpen) return;
+      // Não reposiciona (nem esconde) enquanto o popover está aberto, um
+      // arraste está em andamento, ou a alça foi pressionada: o editor perde o
+      // foco ao interagir com eles, e se zerássemos aqui o popover/alça seria
+      // desmontado antes da ação.
+      if (menuOpen || blockDragActiveRef.current || handlePressedRef.current) {
+        return;
+      }
       setPlusPos(null);
+      setBlockHandle(null);
       return;
     }
+    const containerRect = container.getBoundingClientRect();
+
+    // Caso especial: imagem selecionada (nó de nível superior). O cursor não
+    // fica "dentro" dela, então o "+" e a alça usam o bloco da imagem — mesmo
+    // comportamento dos demais blocos (estilo Notion).
+    const { selection } = ed.state;
+    const isImageSelected =
+      selection instanceof NodeSelection &&
+      selection.node.type.name === "image";
+    if (isImageSelected) {
+      const pos = selection.from;
+      const nodeEl = ed.view.nodeDOM(pos) as HTMLElement | null;
+      if (!nodeEl) {
+        // Nó selecionado ainda sem DOM (ou já removido): limpa para não cair no
+        // ramo geral e posicionar o "+"/alça com coordenadas inválidas.
+        setPlusPos(null);
+        setBlockHandle(null);
+        return;
+      }
+      const nodeRect = nodeEl.getBoundingClientRect();
+      // No TOPO da imagem (não centralizado): os botões usam
+      // `-translate-y-1/2`, então `top` fica ~10px abaixo do topo para
+      // encostarem no canto superior esquerdo da imagem.
+      const top = nodeRect.top + 10 - containerRect.top + container.scrollTop;
+      const left = nodeRect.left - containerRect.left;
+      setPlusPos({ top, left });
+      setBlockHandle({ pos, top, left });
+      return;
+    }
+
     const { from } = ed.state.selection;
     // Retângulo da posição ATUAL do cursor (coordenadas da tela). Usar `from`
     // (e não o início do bloco) faz o "+" acompanhar a linha onde o usuário
     // clicou, mesmo em parágrafos com várias linhas.
     const rect = ed.view.coordsAtPos(from);
-    const containerRect = container.getBoundingClientRect();
     // Centraliza o botão na altura da linha (não no topo dela).
     const lineCenter = (rect.top + rect.bottom) / 2;
     setPlusPos({
       top: lineCenter - containerRect.top + container.scrollTop,
       left: rect.left - containerRect.left,
     });
+
+    // Bloco ao qual o "+" e a alça se ancoram. Fora de colunas é o bloco de
+    // nível superior sob o cursor (estilo Notion, alça na ALTURA DO BLOCO). Em
+    // um layout lado a lado, é o bloco DENTRO da coluna — assim os botões ficam
+    // no topo da coluna do conteúdo, e não da linha inteira.
+    const $from = ed.state.selection.$from;
+    const pos = resolveHandleBlockPos($from);
+    if (pos !== null) {
+      const nodeEl = ed.view.nodeDOM(pos) as HTMLElement | null;
+      if (nodeEl) {
+        const nodeRect = nodeEl.getBoundingClientRect();
+        setBlockHandle({
+          pos,
+          top:
+            (nodeRect.top + nodeRect.bottom) / 2 -
+            containerRect.top +
+            container.scrollTop,
+          left: nodeRect.left - containerRect.left,
+        });
+        return;
+      }
+    }
+    setBlockHandle(null);
   }, [editor, menuOpen]);
 
   // Reposiciona o "+" a cada mudança de seleção/transação e em scroll/resize.
@@ -561,6 +879,416 @@ export function PageEditor({
       dom.removeEventListener("mouseup", onPointerUp);
     };
   }, [editor, updatePlusPosition]);
+
+  /**
+   * A partir da posição do ponteiro, encontra o bloco sob ele e decide o modo
+   * de soltura. A busca é feita entre os IRMÃOS do bloco arrastado — os blocos
+   * de nível superior do documento, ou os blocos internos da mesma coluna
+   * quando o arraste parte de um layout lado a lado.
+   *
+   * Quando o ponteiro está sobre a metade ESQUERDA ou DIREITA de um bloco (fora
+   * da faixa central vertical), ativa o modo lado a lado (`"side"`); caso
+   * contrário, empilha antes/depois do bloco (`"above"`). Devolve `null` quando
+   * não há bloco algum.
+   */
+  const resolveBlockDropTarget = useCallback(
+    (clientX: number, clientY: number, from: number): BlockDropTarget | null => {
+      const ed = editor;
+      if (!ed) return null;
+      // Container dos irmãos do bloco arrastado (doc ou coluna).
+      const container = draggedSiblingsContainer(ed, from);
+      const siblings: { node: import("@tiptap/pm/model").Node; offset: number }[] =
+        [];
+      container.node.forEach((node, offset) => {
+        siblings.push({ node, offset: container.start + offset });
+      });
+      // Faixa central (proporção da largura) reservada para o empilhamento
+      // acima/abaixo. Fora dela, o drop vira layout lado a lado.
+      const centerBand = 0.34;
+      let found: BlockDropTarget | null = null;
+      for (const { node, offset } of siblings) {
+        if (found !== null) break;
+        const el = ed.view.nodeDOM(offset) as HTMLElement | null;
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (clientY < rect.top || clientY > rect.bottom) continue;
+        // Alvo já é um layout lado a lado: a intenção é SEMPRE acrescentar uma
+        // coluna (nunca empilhar no meio). Usa a metade da COLUNA sob o ponteiro
+        // para decidir se a nova coluna entra à esquerda ou à direita dela.
+        if (node.type.name === "blockColumns") {
+          const cols = Array.from(
+            el.querySelectorAll<HTMLElement>("[data-block-column]"),
+          );
+          let side: "left" | "right" = "right";
+          for (const col of cols) {
+            const cr = col.getBoundingClientRect();
+            if (clientX >= cr.left && clientX <= cr.right) {
+              side = clientX < cr.left + cr.width / 2 ? "left" : "right";
+              break;
+            }
+          }
+          // Alinha ao fim do container quando o ponteiro passa da última coluna.
+          found = { over: offset, mode: "side", side };
+          break;
+        }
+        // Decisão horizontal pela largura VISUAL do bloco (a imagem, não o
+        // container de redimensionamento de largura total — ver helper).
+        const hRect = horizontalDropRect(el);
+        const relativeX = (clientX - hRect.left) / Math.max(hRect.width, 1);
+        const side: "left" | "right" = relativeX < 0.5 ? "left" : "right";
+        const inRow = clientX >= hRect.left && clientX <= hRect.right;
+        const inCenter =
+          inRow &&
+          relativeX >= 0.5 - centerBand / 2 &&
+          relativeX <= 0.5 + centerBand / 2;
+        if (inCenter) {
+          // Empilhamento: solta ANTES deste bloco na metade de cima; DEPOIS
+          // (posição = offset + nodeSize) na metade de baixo.
+          const above = clientY < rect.top + rect.height / 2;
+          found = {
+            over: above ? offset : offset + node.nodeSize,
+            mode: "above",
+            side,
+          };
+        } else {
+          found = { over: offset, mode: "side", side };
+        }
+      }
+      if (found !== null) return found;
+      // Acima do primeiro / abaixo do último irmão: empilha no início/fim.
+      const first = siblings[0];
+      if (first) {
+        const el = ed.view.nodeDOM(first.offset) as HTMLElement | null;
+        const r = el?.getBoundingClientRect();
+        if (r && clientY < r.top) {
+          return {
+            over: container.start,
+            mode: "above",
+            side: "left",
+          };
+        }
+      }
+      return {
+        over: container.start + container.node.content.size,
+        mode: "above",
+        side: "left",
+      };
+    },
+    [editor],
+  );
+
+  /** Move o bloco de `from` para logo antes de `to` (ou para o fim). */
+  const moveBlock = useCallback(
+    (from: number, to: number | null) => {
+      const ed = editor;
+      if (!ed) return;
+      const doc = ed.state.doc;
+      const node = doc.nodeAt(from);
+      if (!node) return;
+      // Soltar no próprio lugar: nada a fazer.
+      if (to === from || to === from + node.nodeSize) return;
+      const tr = ed.state.tr;
+      // Remove o nó e recalcula o destino se ele vier DEPOIS da origem.
+      const size = node.nodeSize;
+      tr.delete(from, from + size);
+      // `to` foi calculado sobre o documento ANTES da remoção. Ajusta quando o
+      // destino fica depois da origem (a deleção desloca tudo).
+      let insertAt = to;
+      if (insertAt !== null && insertAt > from) insertAt -= size;
+      if (insertAt === null) insertAt = tr.doc.content.size;
+      tr.insert(insertAt, node);
+      // Se o bloco saiu de dentro de uma coluna e ela ficou vazia, repõe um
+      // parágrafo (o schema exige `block+`) e desfaz containers de coluna
+      // órfãos (menos de 2 colunas).
+      cleanupEmptyColumns(tr, ed.schema.nodes);
+      // Coloca o cursor logo após o bloco movido, para o "+" e a alça
+      // acompanharem a nova posição (e não a linha antiga).
+      const after = Math.min(insertAt + node.nodeSize, tr.doc.content.size);
+      if (node.isAtom) {
+        tr.setSelection(NodeSelection.create(tr.doc, Math.min(insertAt, tr.doc.content.size - 1)));
+      } else {
+        tr.setSelection(TextSelection.near(tr.doc.resolve(after)));
+      }
+      ed.view.dispatch(tr);
+      ed.commands.focus();
+    },
+    [editor],
+  );
+
+  /**
+   * Aplica a soltura do bloco: delega para `placeBlocksSideBySide` no modo lado
+   * a lado (apenas entre blocos de NÍVEL SUPERIOR, quando alvo e arrastado são
+   * distintos) e cai no `moveBlock` (empilhamento acima/abaixo) em qualquer
+   * outro caso — inclusive quando o arraste parte de dentro de uma coluna.
+   */
+  const applyBlockDrop = useCallback(
+    (from: number, target: BlockDropTarget) => {
+      const ed = editor;
+      if (!ed) return;
+      if (target.mode === "side" && target.over !== null) {
+        const doc = ed.state.doc;
+        // `depth === 1` é frágil (em certas posições de fronteira o PM devolve
+        // profundidade 0); checar o PAI direto é mais confiável para saber se a
+        // posição está no nível superior (filha do documento).
+        const fromTopLevel = doc.resolve(from).parent.type.name === "doc";
+        const overTopLevel = doc.resolve(target.over).parent.type.name === "doc";
+        if (fromTopLevel && overTopLevel) {
+          const placed = placeBlocksSideBySide(
+            ed,
+            from,
+            target.over,
+            target.side,
+            target.columnIndex ?? null,
+          );
+          if (placed) return;
+          // Bloco pairando sobre ele mesmo ou alvo inválido: empilha.
+        }
+      }
+      moveBlock(from, target.over);
+    },
+    [editor, moveBlock],
+  );
+
+  /**
+   * Trata o `dragover` do arraste de bloco: aceita o drop e posiciona a linha
+   * indicadora. É anexado ao container em fase de CAPTURA (ver `useEffect`),
+   * para rodar ANTES do handler de DnD do ProseMirror — que, de outro modo,
+   * intercepta o evento e o bloco "volta" para o lugar.
+   */
+  const handleBlockDragOver = useCallback(
+    (e: DragEvent) => {
+      if (!blockDragActiveRef.current && !handlePressedRef.current) return;
+      const ed = editor;
+      const container = containerRef.current;
+      if (!ed || !container) return;
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+      const from = blockDragRef.current?.from;
+      if (from === undefined) return;
+      const target = resolveBlockDropTarget(e.clientX, e.clientY, from);
+      const over = target?.over ?? null;
+      const mode = target?.mode ?? "above";
+      const side = target?.side ?? "left";
+      const columnIndex = target?.columnIndex ?? null;
+      setBlockDrag((cur) => {
+        if (!cur) return cur;
+        if (
+          cur.over === over &&
+          cur.mode === mode &&
+          cur.side === side &&
+          (cur.columnIndex ?? null) === columnIndex
+        ) {
+          return cur;
+        }
+        return {
+          from: cur.from,
+          over,
+          mode,
+          side,
+          left: cur.left,
+          columnIndex,
+        };
+      });
+      const containerRect = container.getBoundingClientRect();
+      // Modo lado a lado: barra VERTICAL na borda do bloco alvo.
+      if (mode === "side" && over !== null) {
+        const el = ed.view.nodeDOM(over) as HTMLElement | null;
+        if (el) {
+          const r = el.getBoundingClientRect();
+          // Alvo já é um layout lado a lado: ancora a barra na borda da COLUNA
+          // sob o ponteiro (onde a nova coluna vai entrar).
+          const cols =
+            columnIndex !== null
+              ? el.querySelectorAll<HTMLElement>("[data-block-column]")
+              : null;
+          const colEl =
+            cols && columnIndex !== null ? cols[columnIndex] : null;
+          if (colEl) {
+            const cr = colEl.getBoundingClientRect();
+            setBlockDropSide({
+              top: r.top - containerRect.top + container.scrollTop,
+              height: r.height,
+              left:
+                (side === "left" ? cr.left : cr.right) -
+                containerRect.left +
+                container.scrollLeft,
+            });
+          } else {
+            // Borda VISUAL do conteúdo (imagem), não do container de largura
+            // total, para a barra encostar de fato no bloco alvo.
+            const hRect = horizontalDropRect(el);
+            setBlockDropSide({
+              top: r.top - containerRect.top + container.scrollTop,
+              height: r.height,
+              left:
+                (side === "left" ? hRect.left : hRect.right) -
+                containerRect.left +
+                container.scrollLeft,
+            });
+          }
+          setBlockDropTop(null);
+          return;
+        }
+      }
+      // Modo acima/abaixo: linha HORIZONTAL antes do bloco alvo (ou no fim).
+      setBlockDropSide(null);
+      let lineTop: number | null = null;
+      const siblings = draggedSiblingsContainer(ed, from);
+      if (over !== null && over < siblings.start + siblings.node.content.size) {
+        const el = ed.view.nodeDOM(over) as HTMLElement | null;
+        if (el) {
+          lineTop =
+            el.getBoundingClientRect().top -
+            containerRect.top +
+            container.scrollTop;
+        }
+      }
+      if (lineTop === null) {
+        // `over` no fim do container: ancora na base do último bloco irmão.
+        let lastPos: number | null = null;
+        siblings.node.forEach((_n, offset) => {
+          lastPos = siblings.start + offset;
+        });
+        if (lastPos !== null) {
+          const el = ed.view.nodeDOM(lastPos) as HTMLElement | null;
+          const r = el?.getBoundingClientRect();
+          if (r) {
+            lineTop = r.bottom - containerRect.top + container.scrollTop;
+          }
+        }
+      }
+      setBlockDropTop(lineTop);
+    },
+    [editor, resolveBlockDropTarget],
+  );
+
+  /** Trata o `drop` do arraste de bloco (fase de captura). */
+  const handleBlockDrop = useCallback(
+    (e: DragEvent) => {
+      const drag = blockDragRef.current;
+      if (!drag) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const resolved = resolveBlockDropTarget(e.clientX, e.clientY, drag.from);
+      // Prefere a decisão do último `dragover` (mesma posição do ponteiro);
+      // recorre à resolução no `drop` quando não houve `dragover`.
+      const target: BlockDropTarget =
+        drag.over !== null || drag.mode === "side"
+          ? {
+              over: drag.over,
+              mode: drag.mode,
+              side: drag.side,
+              columnIndex: drag.columnIndex ?? null,
+            }
+          : resolved ?? { over: null, mode: "above", side: "left" };
+      applyBlockDrop(drag.from, target);
+      handlePressedRef.current = false;
+      setBlockDrag(null);
+      setBlockDropTop(null);
+      setBlockDropSide(null);
+    },
+    [applyBlockDrop, resolveBlockDropTarget],
+  );
+
+  /**
+   * Trata o `dragstart` de um arraste NATIVO de bloco (fase de captura). Hoje,
+   * imagens (e outros nós `draggable`) são arrastáveis pelo PRÓPRIO elemento —
+   * o navegador dispara um DnD nativo que o ProseMirror resolveria sozinho,
+   * EMPILHANDO o bloco ao soltar, sem passar pela nossa lógica de "lado a lado".
+   * Aqui detectamos esse arraste, descobrimos o bloco de origem e semeamos o
+   * estado `blockDrag`, de modo que `dragover`/`drop` (também em captura) passem
+   * a decidir entre empilhar e posicionar LADO A LADO. Quando o arraste parte da
+   * nossa alça (`handlePressedRef`), não fazemos nada: ela já semeia o estado.
+   */
+  const handleBlockDragStartCapture = useCallback(
+    (e: DragEvent) => {
+      if (handlePressedRef.current || blockDragActiveRef.current) return;
+      const ed = editor;
+      if (!ed) return;
+      const target = e.target as HTMLElement | null;
+      // Só nos interessa arraste de conteúdo DENTRO da área editável.
+      if (!target || !ed.view.dom.contains(target)) return;
+      // Descobre o bloco de NÍVEL SUPERIOR arrastado comparando o elemento sob o
+      // drag com a DOM de cada filho do documento (o `nodeDOM` de uma imagem é o
+      // container de redimensionamento, que pode conter o alvo). Isso é mais
+      // robusto do que `posAtDOM`, cujo resultado em nós de node view pode cair
+      // numa posição de profundidade 0.
+      let blockPos: number | null = null;
+      ed.state.doc.forEach((_child, offset) => {
+        if (blockPos !== null) return;
+        const el = ed.view.nodeDOM(offset) as HTMLElement | null;
+        if (el && (el === target || el.contains(target))) blockPos = offset;
+      });
+      if (blockPos === null) return;
+      const node = ed.state.doc.nodeAt(blockPos);
+      if (!node) return;
+      // Intercepta apenas arraste de nós `draggable` (imagem, régua, tabela…).
+      // Arrastar TEXTO selecionado continua com o comportamento padrão do
+      // editor, para não transformar uma seleção de texto em movimento de bloco.
+      if (!node.type.spec.draggable) return;
+      // Impede que o DnD interno do ProseMirror também trate este arraste (ele
+      // empilharia o bloco ao soltar). O drag NATIVO segue normalmente; quem
+      // decide a soltura são os nossos handlers de `dragover`/`drop`.
+      e.stopPropagation();
+      // Semeia o estado e marca a alça como "pressionada" para os demais
+      // handlers (dragover/drop) e para a linha indicadora funcionarem.
+      handlePressedRef.current = true;
+      const containerEl = containerRef.current;
+      const nodeEl = ed.view.nodeDOM(blockPos) as HTMLElement | null;
+      const left =
+        nodeEl && containerEl
+          ? nodeEl.getBoundingClientRect().left -
+            containerEl.getBoundingClientRect().left
+          : 0;
+      setBlockDrag({
+        from: blockPos,
+        over: null,
+        mode: "above",
+        side: "left",
+        left,
+      });
+    },
+    [editor],
+  );
+
+  /**
+   * Limpa o estado do arraste ao término do DnD nativo (disparado no elemento
+   * que iniciou o arraste). Garante que, se o drop ocorrer FORA da área
+   * editável (onde o handler de `drop` não roda), a linha/barra indicadora e o
+   * estado não fiquem presos.
+   */
+  const handleBlockDragEndCapture = useCallback(() => {
+    handlePressedRef.current = false;
+    setBlockDrag(null);
+    setBlockDropTop(null);
+    setBlockDropSide(null);
+  }, []);
+
+  // Anexa os handlers de arraste de bloco ao container em fase de CAPTURA, para
+  // vencerem o DnD interno do ProseMirror (que senão consome o drop).
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+    container.addEventListener("dragstart", handleBlockDragStartCapture, true);
+    container.addEventListener("dragover", handleBlockDragOver, true);
+    container.addEventListener("drop", handleBlockDrop, true);
+    container.addEventListener("dragend", handleBlockDragEndCapture, true);
+    return () => {
+      container.removeEventListener(
+        "dragstart",
+        handleBlockDragStartCapture,
+        true,
+      );
+      container.removeEventListener("dragover", handleBlockDragOver, true);
+      container.removeEventListener("drop", handleBlockDrop, true);
+      container.removeEventListener("dragend", handleBlockDragEndCapture, true);
+    };
+  }, [
+    handleBlockDragStartCapture,
+    handleBlockDragOver,
+    handleBlockDrop,
+    handleBlockDragEndCapture,
+  ]);
 
   /**
    * Decide se o popover de inserção deve abrir para CIMA. Mede a altura real do
@@ -686,42 +1414,149 @@ export function PageEditor({
    * O contorno azul da célula ativa é feito por uma decoração do ProseMirror
    * (extensão `TableCellCursorHighlight`), não aqui.
    */
+  /** Evita reentrância ao despachar a transação que define `colwidth`. */
+  const colWidthDispatchRef = useRef(false);
+  /**
+   * Guarda, por tabela, o nº de colunas para o qual já definimos `colwidth`.
+   * Evita despachar repetidamente a mesma transação (o que causava loop de
+   * atualização) e só reprocessa quando o nº de colunas muda.
+   */
+  const colWidthDoneRef = useRef(new WeakMap<HTMLTableElement, number>());
   const updateTableHandles = useCallback(() => {
     const ed = editor;
     const container = containerRef.current;
-    if (!ed || !container || !ed.isActive("table")) {
+
+    // Define `colwidth` nas colunas que ainda não têm (proporcional ao
+    // container: `container / 3.5`, então até 3 colunas cabem e a partir de 4 a
+    // tabela estoura → barra de rolagem).
+    //
+    // É ESSENCIAL que as colunas tenham `colwidth`: o NodeView do TipTap
+    // (`updateColumns`) dimensiona as colunas por esse atributo. Sem ele, o
+    // plugin de redimensionamento de coluna dispara uma transação a cada
+    // `mousemove`, o NodeView recalcula a largura com `cellMinWidth` (pequeno)
+    // por um instante, a tabela encolhe e o navegador clampa a rolagem
+    // horizontal para o início.
+    if (ed && container && !colWidthDispatchRef.current) {
+      const perCol = Math.round(container.clientWidth / 3.5);
+      if (perCol > 0) {
+        const tr = ed.state.tr;
+        let changed = false;
+        ed.view.dom.querySelectorAll("table").forEach((tableEl) => {
+          const firstRow = tableEl.querySelector("tr");
+          if (!firstRow) return;
+          const cells = Array.from(firstRow.children).filter(
+            (c): c is HTMLElement => c instanceof HTMLElement,
+          );
+          if (cells.length === 0) return;
+          // Já processamos esta tabela para este nº de colunas? não repete.
+          if (colWidthDoneRef.current.get(tableEl) === cells.length) return;
+          colWidthDoneRef.current.set(tableEl, cells.length);
+          // Até 3 colunas: divide a largura do container (preenche a largura).
+          // A partir de 4: usa `perCol` (container / 3.5) → estoura e gera a
+          // barra de rolagem.
+          const colWidth = Math.max(
+            perCol,
+            Math.round(container.clientWidth / cells.length),
+          );
+          for (const cellEl of cells) {
+            let cellPos = -1;
+            try {
+              const inner = ed.view.posAtDOM(cellEl, 0);
+              const $pos = ed.state.doc.resolve(inner);
+              for (let depth = $pos.depth; depth > 0; depth -= 1) {
+                const name = $pos.node(depth).type.name;
+                if (name === "tableCell" || name === "tableHeader") {
+                  cellPos = $pos.before(depth);
+                  break;
+                }
+              }
+            } catch {
+              cellPos = -1;
+            }
+            if (cellPos < 0) continue;
+            const cell = ed.state.doc.nodeAt(cellPos);
+            if (!cell) continue;
+            // Já tem `colwidth` no NÓ? então não mexe (respeita resize do
+            // usuário). O TipTap NÃO renderiza `colwidth` como atributo no DOM,
+            // por isso a checagem é no nó, não em `getAttribute`.
+            const existing = cell.attrs.colwidth;
+            if (Array.isArray(existing) && existing.length > 0) continue;
+            tr.setNodeMarkup(cellPos, undefined, {
+              ...cell.attrs,
+              colwidth: [colWidth],
+            });
+            changed = true;
+          }
+        });
+        if (changed) {
+          colWidthDispatchRef.current = true;
+          try {
+            ed.view.dispatch(tr);
+          } finally {
+            colWidthDispatchRef.current = false;
+          }
+        }
+      }
+    }
+
+    const clearHandles = () => {
       setTableRowHandles((prev) => (prev.length ? [] : prev));
       setTableColHandles((prev) => (prev.length ? [] : prev));
       setInsertColPos(null);
       setInsertRowPos(null);
+    };
+
+    if (!ed || !container) {
+      clearHandles();
       return;
     }
 
-    // Localiza o nó da tabela que contém o cursor.
+    // Posição da tabela que contém o cursor (se houver).
     const { $from } = ed.state.selection;
-    let tablePos = -1;
+    let cursorTableDepth = -1;
     for (let depth = $from.depth; depth > 0; depth -= 1) {
       if ($from.node(depth).type.name === "table") {
-        tablePos = $from.before(depth);
+        cursorTableDepth = depth;
         break;
       }
     }
-    if (tablePos < 0) {
-      setTableRowHandles([]);
-      setTableColHandles([]);
+    const cursorTablePos =
+      cursorTableDepth >= 0 ? $from.before(cursorTableDepth) : -1;
+
+    // Tabela alvo: a que está sob o mouse (hover) ou, na ausência, a que contém
+    // o cursor. Assim as alças e os botões "+" aparecem no hover mesmo sem foco.
+    const hoveredTable = hoveredTableElRef.current;
+    let tableEl: HTMLTableElement | null =
+      hoveredTable && ed.view.dom.contains(hoveredTable) ? hoveredTable : null;
+    if (!tableEl && cursorTablePos >= 0) {
+      const dom = ed.view.nodeDOM(cursorTablePos);
+      if (dom instanceof HTMLElement) {
+        tableEl =
+          dom instanceof HTMLTableElement ? dom : dom.querySelector("table");
+      }
+    }
+
+    if (!tableEl) {
+      clearHandles();
       return;
     }
 
-    const dom = ed.view.nodeDOM(tablePos);
-    if (!(dom instanceof HTMLElement)) {
-      setTableRowHandles([]);
-      setTableColHandles([]);
-      return;
+    // Posição (no documento) do nó da tabela alvo.
+    let tablePos = -1;
+    try {
+      const pos = ed.view.posAtDOM(tableEl, 0);
+      const $pos = ed.state.doc.resolve(pos);
+      for (let depth = $pos.depth; depth > 0; depth -= 1) {
+        if ($pos.node(depth).type.name === "table") {
+          tablePos = $pos.before(depth);
+          break;
+        }
+      }
+    } catch {
+      tablePos = -1;
     }
-    const tableEl = dom.querySelector("table");
-    if (!tableEl) {
-      setTableRowHandles([]);
-      setTableColHandles([]);
+    if (tablePos < 0) {
+      clearHandles();
       return;
     }
 
@@ -742,15 +1577,29 @@ export function PageEditor({
           (c): c is HTMLElement => c instanceof HTMLElement,
         )
       : [];
+    // Faixa horizontal VISÍVEL do `.tableWrapper` (a tabela é recortada por ele
+    // quando tem muitas colunas). Alças fora dessa faixa não devem aparecer.
+    const wrapperEl = tableEl.closest(".tableWrapper");
+    let visLeft = Number.NEGATIVE_INFINITY;
+    let visRight = Number.POSITIVE_INFINITY;
+    if (wrapperEl instanceof HTMLElement) {
+      const wr = toLocal(wrapperEl.getBoundingClientRect());
+      visLeft = wr.left;
+      visRight = wr.left + wrapperEl.clientWidth;
+    }
     const cols: TableHandle[] = firstRowCells.map((cell, index) => {
       const r = toLocal(cell.getBoundingClientRect());
+      const center = r.left + r.width / 2;
       return {
         index,
         // Centro horizontal da coluna, encaixado SOBRE a borda superior dela
         // (a linha física da grade), como no Notion.
-        left: r.left + r.width / 2,
+        left: center,
         top: tableRect.top,
         width: r.width,
+        // Só mostra a alça/barrinha se o centro da coluna estiver na área
+        // visível (evita a alça "flutuando" fora da tabela à direita).
+        visible: center >= visLeft && center <= visRight,
       };
     });
 
@@ -780,16 +1629,28 @@ export function PageEditor({
     });
 
     // --- Botão "+" (inserir linha): faixa horizontal ABAIXO da tabela, com a
-    // LARGURA dela. ---
+    // LARGURA dela. Alinhado ao `.tableWrapper` (não à tabela) para não se
+    // deslocar quando a rolagem horizontal ocorre; a largura é limitada à área
+    // VISÍVEL do wrapper (o container inclui o padding-right da página e ficaria
+    // maior que a tabela). ---
+    const tableWrapperEl = tableEl.closest(".tableWrapper");
+    let rowButtonLeft = tableRect.left;
+    let rowButtonWidth = tableRect.width;
+    if (tableWrapperEl instanceof HTMLElement) {
+      rowButtonLeft = toLocal(tableWrapperEl.getBoundingClientRect()).left;
+      rowButtonWidth = Math.min(tableRect.width, tableWrapperEl.clientWidth);
+    }
     setInsertRowPos({
       top: tableRect.top + tableRect.height + 4,
-      left: tableRect.left,
-      width: tableRect.width,
+      left: rowButtonLeft,
+      width: rowButtonWidth,
       tablePos,
     });
 
     // --- Botão "⋮" da CÉLULA ativa (menu contextual), no canto sup. direito. ---
-    const cellPos = gridIndexAtCursor(ed);
+    // Só faz sentido quando o CURSOR está na tabela alvo (não apenas no hover).
+    const cursorInTarget = cursorTablePos >= 0 && cursorTablePos === tablePos;
+    const cellPos = cursorInTarget ? gridIndexAtCursor(ed) : null;
     let nextCellMenu: { top: number; left: number } | null = null;
     if (cellPos) {
       const tr = tableEl.querySelectorAll("tr")[cellPos.row];
@@ -872,30 +1733,6 @@ export function PageEditor({
     document.addEventListener("mousedown", onDocClick);
     return () => document.removeEventListener("mousedown", onDocClick);
   }, [cellMenuPanelOpen]);
-
-  // Reposiciona as alças durante o REDIMENSIONAMENTO de colunas em tempo real.
-  // O handle do `column-resize-handle` altera larguras do DOM sem emitir
-  // transação; um `ResizeObserver` sobre a tabela sob o cursor mantém as alças
-  // alinhadas. (Mesmo padrão usado para a imagem.)
-  useEffect(() => {
-    if (!editor) return;
-    const { $from } = editor.state.selection;
-    let tablePos = -1;
-    for (let depth = $from.depth; depth > 0; depth -= 1) {
-      if ($from.node(depth).type.name === "table") {
-        tablePos = $from.before(depth);
-        break;
-      }
-    }
-    if (tablePos < 0) return;
-    const dom = editor.view.nodeDOM(tablePos);
-    if (!(dom instanceof HTMLElement)) return;
-    const tableEl = dom.querySelector("table");
-    if (!tableEl) return;
-    const observer = new ResizeObserver(() => updateTableHandlesRef.current?.());
-    observer.observe(tableEl);
-    return () => observer.disconnect();
-  }, [editor, tableRowHandles, tableColHandles]);
 
 
 
@@ -1087,21 +1924,32 @@ export function PageEditor({
     const isImageSelected =
       selection instanceof NodeSelection && selection.node.type.name === "image";
 
-    if (isImageSelected) {
-      // Remove o nó de imagem selecionado e restaura o cursor.
-      editor.chain().focus().deleteSelection().run();
-    } else if (pos != null) {
-      // Fallback: apaga o nó exatamente na posição guardada.
-      editor
-        .chain()
-        .focus()
-        .deleteRange({ from: pos, to: pos + 1 })
-        .run();
+    // Posição do nó de imagem a remover: a seleção tem prioridade; senão usa a
+    // posição guardada pelo hover do menu.
+    const imagePos = isImageSelected ? selection.from : pos;
+
+    if (imagePos != null) {
+      if (isImageSelected) {
+        // Remove o nó de imagem selecionado e restaura o cursor. Se a imagem
+        // estiver num layout lado a lado, o plugin `BlockColumnsCleanup` remove
+        // a coluna esvaziada (e dissolve o container) automaticamente.
+        editor.chain().deleteSelection().run();
+      } else {
+        // Fallback: apaga o nó exatamente na posição guardada.
+        editor.chain().deleteRange({ from: imagePos, to: imagePos + 1 }).run();
+      }
     }
 
     setImageMenuOpen(false);
     setImageMenuPos(null);
     imageMenuPosRef.current = null;
+    setPlusPos(null);
+    setBlockHandle(null);
+    hoveredImagePosRef.current = null;
+    // Depois de excluir, tira o foco do editor: sem foco, `updatePlusPosition`
+    // não reancora o "+" e a alça no bloco/imagem vizinho — os botões saem da
+    // tela imediatamente (estilo Notion, onde só reaparecem ao interagir).
+    editor.commands.blur();
   };
 
   /** Faz upload do arquivo escolhido no Supabase Storage e insere a imagem. */
@@ -1196,21 +2044,58 @@ export function PageEditor({
     setTableHandleMenu(null);
   };
   /**
+   * Coloca o cursor dentro da célula `cellEl` (via DOM), resolvendo a posição
+   * de texto mais próxima. Evita o cálculo por `TableMap` (que retorna posições
+   * relativas ao início do conteúdo e deslocava a seleção em 1, gerando
+   * "TextSelection endpoint not pointing into a node with inline content").
+   */
+  const setCellCursor = (cellEl: HTMLElement) => {
+    const inner = editor.view.posAtDOM(cellEl, 0);
+    const textPos = TextSelection.near(editor.state.doc.resolve(inner), 1).from;
+    editor.chain().focus().setTextSelection(textPos).run();
+  };
+  /**
    * Insere uma coluna à direita da ÚLTIMA coluna da tabela, mesmo quando o
-   * cursor NÃO está dentro dela (o botão "+" fica fora da tabela). Posiciona o
-   * cursor na primeira célula da última coluna (via posição da tabela) e então
-   * insere a coluna.
+   * cursor NÃO está dentro dela (o botão "+" fica fora da tabela).
    */
   const insertColumnAfterLast = () => {
     const pos = insertColPos?.tablePos;
     if (pos == null) return;
-    const table = editor.state.doc.nodeAt(pos);
-    if (!table || table.type.name !== "table") return;
-    const map = TableMap.get(table);
-    const lastCol = map.width - 1;
-    const cellPos = pos + map.positionAt(0, lastCol, table);
-    editor.chain().focus().setTextSelection(cellPos + 1).run();
-    editor.chain().addColumnAfter().run();
+    const tableDom = editor.view.nodeDOM(pos);
+    const tableEl =
+      tableDom instanceof HTMLElement ? tableDom.querySelector("table") : null;
+    const firstRowEl = tableEl?.querySelector("tr") ?? null;
+    if (!firstRowEl || firstRowEl.children.length === 0) return;
+    const lastCol = firstRowEl.children.length - 1;
+    const lastCellEl = firstRowEl.children[lastCol];
+    if (!(lastCellEl instanceof HTMLElement)) return;
+    setCellCursor(lastCellEl);
+    editor.chain().focus().addColumnAfter().run();
+
+    // Deixa a coluna recém-inserida um pouco mais estreita que as demais (o
+    // NodeView da tabela dimensiona as colunas pelo `colwidth` da primeira
+    // linha).
+    const newCol = lastCol + 1;
+    const perCol = (containerRef.current?.clientWidth ?? 0) / 3.5;
+    const newWidth = Math.max(64, Math.round(perCol * 0.7));
+    const newCellEl = tableEl?.querySelector("tr")?.children[newCol];
+    if (newCellEl instanceof HTMLElement) {
+      try {
+        const inner = editor.view.posAtDOM(newCellEl, 0);
+        const textPos = TextSelection.near(
+          editor.state.doc.resolve(inner),
+          1,
+        ).from;
+        editor
+          .chain()
+          .focus()
+          .setTextSelection(textPos)
+          .setCellAttribute("colwidth", [newWidth])
+          .run();
+      } catch {
+        // Ignora falhas de resolução de posição.
+      }
+    }
   };
   /**
    * Insere uma linha ABAIXO da última linha da tabela, mesmo quando o cursor
@@ -1220,13 +2105,15 @@ export function PageEditor({
   const insertRowAfterLast = () => {
     const pos = insertRowPos?.tablePos;
     if (pos == null) return;
-    const table = editor.state.doc.nodeAt(pos);
-    if (!table || table.type.name !== "table") return;
-    const map = TableMap.get(table);
-    const lastRow = map.height - 1;
-    const cellPos = pos + map.positionAt(lastRow, 0, table);
-    editor.chain().focus().setTextSelection(cellPos + 1).run();
-    editor.chain().addRowAfter().run();
+    const tableDom = editor.view.nodeDOM(pos);
+    const tableEl =
+      tableDom instanceof HTMLElement ? tableDom.querySelector("table") : null;
+    const rowEls = tableEl ? Array.from(tableEl.querySelectorAll("tr")) : [];
+    const lastRowEl = rowEls[rowEls.length - 1];
+    const firstCellEl = lastRowEl?.children[0];
+    if (!(firstCellEl instanceof HTMLElement)) return;
+    setCellCursor(firstCellEl);
+    editor.chain().focus().addRowAfter().run();
   };
   /** Exclui a linha `index` (base 0). Usado pelo popover das alças de linha. */
   const deleteRowAt = (index: number) => {
@@ -1427,7 +2314,20 @@ export function PageEditor({
       const row = cell.parentElement as HTMLTableRowElement | null;
       const rowIndex = row ? row.rowIndex : null;
       setHoveredRow((prev) => (prev === rowIndex ? prev : rowIndex));
+
+      // Define a tabela alvo das alças/botões como a que está sob o mouse, para
+      // que apareçam no hover mesmo sem foco. Recalcula só quando muda.
+      const tableEl = cell.closest("table") as HTMLTableElement | null;
+      if (tableEl && tableEl !== hoveredTableElRef.current) {
+        hoveredTableElRef.current = tableEl;
+        updateTableHandlesRef.current?.();
+      }
     } else {
+      // Fora de uma célula (parágrafo, botão "+ coluna", gutter): apenas limpa o
+      // destaque. NÃO limpa `hoveredTableElRef` nem recalcula aqui — recalcular
+      // ao passar o mouse no botão (fora da tabela) causava reflow e a rolagem
+      // horizontal da tabela voltava ao início. A tabela alvo é limpa só ao
+      // sair do container (`handleImageMouseLeave`).
       setHoveredColumn(null);
       setHoveredRow(null);
     }
@@ -1450,6 +2350,10 @@ export function PageEditor({
   const handleImageMouseLeave = () => {
     setHoveredColumn(null);
     setHoveredRow(null);
+    if (hoveredTableElRef.current !== null) {
+      hoveredTableElRef.current = null;
+      updateTableHandlesRef.current?.();
+    }
     if (hoveredImagePosRef.current == null) return;
     hoveredImagePosRef.current = null;
     updateImageMenuPosition();
@@ -1518,6 +2422,11 @@ export function PageEditor({
       >
         {mounted ? (
           <>
+            {/* Overlays flutuantes agrupados em `display: contents` para que as
+                atualizações do React nos overlays (ex.: mostrar/ocultar o botão
+                "+ coluna" ao sair da última coluna) não mexam na posição do
+                `EditorContent` — o que reposicionava a rolagem da tabela. */}
+            <div className="contents">
             {/* Botão "+" flutuante: aparece à esquerda da linha onde está o
                 cursor, no estilo do Notion. Abre o popover de inserção. */}
             {plusPos && !menuOpen ? (
@@ -1533,11 +2442,97 @@ export function PageEditor({
                   setInsertTab("menu");
                   setMenuOpen(true);
                 }}
-                className="absolute z-20 flex h-6 w-6 -translate-y-1/2 items-center justify-center rounded border bg-popover text-muted-foreground opacity-70 shadow-sm transition-colors hover:bg-accent hover:text-foreground hover:opacity-100"
-                style={{ top: plusPos.top, left: PLUS_GUTTER_LEFT }}
+                className="absolute z-20 flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded border bg-popover text-muted-foreground opacity-70 shadow-sm transition-colors hover:bg-accent hover:text-foreground hover:opacity-100"
+                style={{
+                  // Alinha o "+" à MESMA altura da alça de arraste (centro do
+                  // bloco) para os dois botões ficarem lado a lado sem desvio.
+                  top: blockHandle?.top ?? plusPos.top,
+                  // No gutter imediatamente à ESQUERDA do bloco. Fora de
+                  // colunas coincide com a margem fixa; dentro de uma coluna
+                  // acompanha a borda esquerda do conteúdo daquela coluna.
+                  left:
+                    blockHandle !== null
+                      ? blockHandle.left - CONTENT_LEFT
+                      : PLUS_GUTTER_LEFT,
+                }}
               >
-                <Plus className="h-4 w-4" />
+                <Plus className="h-3.5 w-3.5" />
               </button>
+            ) : null}
+
+            {/* Alça de arraste do bloco (à direita do "+"). Arrasta o bloco sob
+                o cursor para reordenar (estilo Notion). */}
+            {blockHandle && !menuOpen ? (
+              <button
+                type="button"
+                draggable
+                // Marca que a alça foi pressionada (sem `preventDefault`, que
+                // suprimiria o arraste nativo). Mantém a alça visível mesmo se o
+                // editor perder o foco no `mousedown`.
+                onPointerDown={() => {
+                  handlePressedRef.current = true;
+                }}
+                onDragStart={(e) => {
+                  e.dataTransfer.effectAllowed = "move";
+                  e.dataTransfer.setData("text/plain", "block");
+                  setBlockDrag({
+                    from: blockHandle.pos,
+                    over: null,
+                    mode: "above",
+                    side: "left",
+                    left: blockHandle.left,
+                  });
+                }}
+                onDragEnd={() => {
+                  handlePressedRef.current = false;
+                  setBlockDrag(null);
+                  setBlockDropTop(null);
+                  setBlockDropSide(null);
+                  // Recalcula a posição da alça (o foco pode ter mudado).
+                  updatePlusPosition();
+                }}
+                aria-label="Arrastar bloco"
+                title="Arrastar para mover o bloco"
+                className={cn(
+                  "absolute z-20 flex h-5 w-5 -translate-y-1/2 cursor-grab items-center justify-center rounded border bg-popover text-muted-foreground opacity-70 shadow-sm transition-colors hover:bg-accent hover:text-foreground hover:opacity-100 active:cursor-grabbing",
+                  blockDrag?.from === blockHandle.pos && "opacity-40",
+                )}
+                style={{
+                  top: blockHandle.top,
+                  left: blockHandle.left - CONTENT_LEFT + BLOCK_HANDLE_LEFT,
+                }}
+              >
+                <GripVertical className="h-3.5 w-3.5" />
+              </button>
+            ) : null}
+
+            {/* Linha indicadora da posição de soltura do bloco arrastado
+                (empilhamento acima/abaixo). Alinha ao gutter do bloco de
+                origem, acompanhando a coluna quando o arraste parte dela. */}
+            {blockDrag && blockDropTop !== null ? (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute z-20 h-0.5 bg-primary"
+                style={{
+                  top: blockDropTop,
+                  left: blockDrag.left - CONTENT_LEFT + BLOCK_HANDLE_LEFT,
+                  right: 4,
+                }}
+              />
+            ) : null}
+
+            {/* Barra indicadora do layout lado a lado: posiciona o bloco à
+                esquerda/direita do bloco alvo. */}
+            {blockDrag && blockDropSide !== null ? (
+              <div
+                aria-hidden
+                className="pointer-events-none absolute z-20 w-0.5 bg-primary"
+                style={{
+                  top: blockDropSide.top,
+                  height: blockDropSide.height,
+                  left: blockDropSide.left,
+                }}
+              />
             ) : null}
 
             {/* Popover de inserção de blocos (imagem e tabela). */}
@@ -1812,6 +2807,9 @@ export function PageEditor({
                 reordena a coluna. Ao passar o mouse sobre QUALQUER célula da
                 coluna, aparece uma barrinha no topo dela com a alça. */}
             {tableColHandles.map((h) => {
+              // Não desenha a alça/barrinha de colunas fora da área visível da
+              // tabela (ex.: roladas para fora à direita).
+              if (h.visible === false) return null;
               // O botão de arrastar aparece ao passar o mouse sobre a barrinha da
               // coluna, e permanece enquanto o menu/arraste está em andamento.
               const showHandle =
@@ -2354,14 +3352,8 @@ export function PageEditor({
                 Concentra TODAS as ações que antes ficavam na barra fixa. */}
             <BubbleMenu
               editor={editor}
-              options={{ placement: "top", offset: 8 }}
-              shouldShow={({ editor: ed, from, to, state }) =>
-                ed.isEditable &&
-                from !== to &&
-                !ed.isActive("codeBlock") &&
-                // Não mostrar sobre uma imagem selecionada (tem menu próprio).
-                !(state.selection instanceof NodeSelection)
-              }
+              options={BUBBLE_MENU_OPTIONS}
+              shouldShow={bubbleMenuShouldShow}
               className="flex flex-wrap items-center gap-0.5 rounded-md border bg-popover p-1 text-popover-foreground shadow-md"
             >
               {menuButton(
@@ -2452,6 +3444,7 @@ export function PageEditor({
                 () => editor.chain().focus().redo().run(),
               )}
             </BubbleMenu>
+            </div>
 
             <EditorContent editor={editor} />
           </>

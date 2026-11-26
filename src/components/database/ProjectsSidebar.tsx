@@ -26,9 +26,7 @@ import {
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import { AppSwitcher } from "@/components/calendar/AppSwitcher";
-import { SidebarTopBar } from "@/components/calendar/SidebarTopBar";
-import type { AppView } from "@/store/useCalendarStore";
+import { SidebarTopBar } from "@/components/layout/SidebarTopBar";
 import {
   DEFAULT_PROJECT_COLOR,
   defaultColorForCategory,
@@ -107,6 +105,8 @@ interface ProjectsSidebarProps {
   ) => void;
   /** Exclui uma categoria (os projetos que a usavam ficam sem categoria). */
   onDeleteCategory: (id: string) => void;
+  /** Renomeia um projeto (input do popover de opções). */
+  onRenameProject: (id: string, name: string) => void;
   /** Exclui um projeto (e, em cascata, os databases vinculados a ele). */
   onDeleteProject: (id: string) => void;
   /**
@@ -118,31 +118,35 @@ interface ProjectsSidebarProps {
   /** Fecha a gaveta do celular ao navegar (abrir projeto/database/busca). */
   onCloseMobile?: () => void;
   /**
-   * No desktop a sidebar hospeda o alternador Calendário/Workspace no topo
-   * (o cabeçalho deixa de exibi-lo).
+   * Sidebar em modo fixo (telas largas): hospeda o logo + perfil do usuário no
+   * topo e não usa a gaveta off-canvas. Verdadeiro tanto no shell Electron
+   * quanto no navegador com viewport ≥ `md`.
    */
-  showAppSwitcher?: boolean;
-  /** Área do app ativa (para o alternador). */
-  appView?: AppView;
-  /** Troca de área do app (para o alternador). */
-  onChangeAppView?: (view: AppView) => void;
-  /** Dados do usuário (logo + perfil no topo da sidebar, no desktop). */
+  isDesktop?: boolean;
+  /** Dados do usuário (logo + perfil no topo da sidebar, nesta ordem). */
   userName?: string;
   userEmail?: string;
   userAvatar?: string | null;
   /**
    * Estado minimizado (controlado pelo pai). Quando não informado, a sidebar
-   * permanece expandida. O pai (`DatabaseView`) é quem persiste a preferência,
-   * porque o botão de minimizar vive na faixa de abas da barra de título.
+   * permanece expandida. O pai (`DatabaseView`) é quem persiste a preferência.
    */
   collapsed?: boolean;
   /** Alterna o estado minimizado (fornecido pelo pai). */
   onToggleCollapsed?: () => void;
   /**
-   * Esconde o botão de minimizar do cabeçalho. Usado no desktop, onde o
+   * Esconde o botão de minimizar do cabeçalho. Usado no shell Electron, onde o
    * controle passa a viver na faixa da barra de título (ao lado das abas).
    */
   hideMinimizeButton?: boolean;
+  /**
+   * Permite que a sidebar fique oculta quando minimizada. Só é seguro quando
+   * existe um controle externo para reabri-la (a faixa da barra de título do
+   * Electron). No navegador em tela larga não há esse controle, então a sidebar
+   * é sempre exibida (ao minimizar, o botão de reabrir fica na própria faixa da
+   * sidebar).
+   */
+  allowCollapse?: boolean;
 }
 /**
  * Popover de **gerenciamento de categorias** aberto pelo botão de ícone da
@@ -631,8 +635,7 @@ function ProjectDatabasesPopover({
  * permitindo alternar entre eles sem voltar à grade. Também permite criar um
  * novo projeto pelo botão "Novo projeto" e **gerenciar as categorias** pelo
  * botão de ícone logo abaixo (criar / renomear / recolorir / excluir). Pode ser
- * minimizada — a preferência é guardada em localStorage, no mesmo padrão da
- * sidebar do calendário.
+ * minimizada — a preferência é guardada em localStorage.
  */
 export function ProjectsSidebar({
   projects,
@@ -650,18 +653,18 @@ export function ProjectsSidebar({
   onUpdateProject,
   onUpdateCategory,
   onDeleteCategory,
+  onRenameProject,
   onDeleteProject,
   mobileOpen = false,
   onCloseMobile,
-  showAppSwitcher = false,
-  appView = "database",
-  onChangeAppView,
+  isDesktop = false,
   userName,
   userEmail,
   userAvatar,
   collapsed = false,
   onToggleCollapsed,
   hideMinimizeButton = false,
+  allowCollapse = false,
 }: ProjectsSidebarProps) {
   /** Categorias recolhidas pelo usuário (por nome). */
   const [collapsedGroups, setCollapsedGroups] = useState<Set<string>>(new Set());
@@ -1015,12 +1018,16 @@ export function ProjectsSidebar({
     [closeMobile, onOpenSearchResult],
   );
 
-  // Minimizada: a sidebar some por completo (sem o rail de ícones). O controle
-  // para expandir fica na faixa de abas da barra de título (`DatabaseView`). No
-  // celular a gaveta sempre mostra a versão expandida.
-  if (collapsed && !mobileOpen) {
+  // Minimizada com controle externo (Electron): a sidebar some por completo; o
+  // botão de reabrir fica na faixa da barra de título. Sem controle externo
+  // (navegador em tela larga) a sidebar nunca é ocultada — o botão de minimizar
+  // também não aparece — para não "sumir" sem forma de reabrir.
+  if (collapsed && allowCollapse && !mobileOpen) {
     return null;
   }
+
+  const showMinimizeButton =
+    !hideMinimizeButton && (mobileOpen || allowCollapse);
 
   return (
     <aside
@@ -1055,7 +1062,7 @@ export function ProjectsSidebar({
       )}
     >
       {/* Logo + perfil no topo (só no desktop). */}
-      {showAppSwitcher ? (
+      {isDesktop ? (
         <SidebarTopBar
           userName={userName ?? ""}
           userEmail={userEmail ?? ""}
@@ -1063,18 +1070,8 @@ export function ProjectsSidebar({
         />
       ) : null}
 
-      {/* Alternador: só o Workspace no topo; o Calendário fica no pé da sidebar. */}
-      {showAppSwitcher && onChangeAppView ? (
-        <AppSwitcher
-          appView={appView}
-          onChangeAppView={onChangeAppView}
-          only="database"
-          className="app-no-drag w-full flex-none"
-        />
-      ) : null}
-
-      {/* Região rolável (rótulo + lista de projetos). O rodapé (Calendário +
-          perfil) fica fixo fora dela, no pé da sidebar. */}
+      {/* Região rolável (rótulo + lista de projetos). O rodapé (perfil) fica
+          fixo fora dela, no pé da sidebar. */}
       {/* Coluna (rótulo fixo + lista rolável): só a lista de projetos criados
           rola; "Projetos"/"Novo projeto" fica fixo no topo. */}
       <div className="flex min-h-0 flex-1 flex-col gap-3">
@@ -1123,7 +1120,7 @@ export function ProjectsSidebar({
               <Tags className="h-3.5 w-3.5" />
             </button>
 
-            {hideMinimizeButton ? null : (
+            {showMinimizeButton ? (
               <button
                 type="button"
                 // No celular não existe estado "minimizado" (a gaveta sempre abre
@@ -1142,7 +1139,7 @@ export function ProjectsSidebar({
               >
                 <PanelLeftClose className="h-4 w-4" />
               </button>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -1424,6 +1421,7 @@ export function ProjectsSidebar({
         <ProjectOptionsPopover
           anchorEl={optionsAnchor.el}
           projectName={optionsAnchor.project.name}
+          onRename={(name) => onRenameProject(optionsAnchor.project.id, name)}
           onDelete={() => onDeleteProject(optionsAnchor.project.id)}
           onClose={() => setOptionsAnchor(null)}
         />

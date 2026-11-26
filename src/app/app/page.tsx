@@ -1,8 +1,8 @@
-import { CalendarProvider } from "@/components/calendar/CalendarProvider";
+import { AppShell } from "@/components/layout/AppShell";
 import { createClient } from "@/lib/supabase/server";
 
 export const metadata = {
-  title: "Nottase · Calendário Anual",
+  title: "Nottase · Workspace",
 };
 
 export default async function AppPage() {
@@ -32,7 +32,7 @@ export default async function AppPage() {
       className="flex h-screen flex-col overflow-hidden bg-background"
       style={{ height: "100dvh" }}
     >
-      <CalendarProvider
+      <AppShell
         userName={displayName}
         userEmail={user?.email ?? ""}
         userAvatar={avatarUrl}

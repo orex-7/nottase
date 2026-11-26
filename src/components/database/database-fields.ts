@@ -465,6 +465,85 @@ export function moveColumnTo(
   return next;
 }
 
+/** Retângulo horizontal (coordenadas da tela) de uma coluna visível. */
+export interface ColumnRect {
+  id: string;
+  left: number;
+  right: number;
+  width: number;
+}
+
+/** Coluna sob o centro do arraste e se o encaixe é depois dela. */
+export interface ColumnDropTarget {
+  /** Id da coluna visada (a arrastada é sempre ignorada). */
+  targetId: string;
+  /** `true` = soltar **depois** dela; `false` = antes dela. */
+  after: boolean;
+}
+
+/**
+ * Acha a coluna sob o centro horizontal do arraste. Recebe os retângulos
+ * medidos (no início do arraste) em vez de ler o DOM, para o `handleDragMove`
+ * não fazer layout síncrono a cada movimento. A régua é a mesma de antes: a
+ * metade direita da coluna (`center - rect.left > rect.width / 2`) solta
+ * depois dela. Quando o centro passou da última coluna, devolve a última com
+ * `after: true` (equivale a "soltar no fim"). Devolve `null` quando o centro
+ * está fora das colunas, à esquerda/sobre apenas a arrastada, ou quando não há
+ * outra coluna — `draggedId` é ignorado na busca, como hoje, para que a régua
+ * continue sendo "sobre qual **outra** coluna está o centro".
+ */
+export function resolveColumnDropTarget(
+  rects: ColumnRect[],
+  draggedId: string,
+  center: number,
+): ColumnDropTarget | null {
+  let targetId: string | null = null;
+  let after = false;
+  let last: ColumnRect | null = null;
+  for (const rect of rects) {
+    if (!rect.id || rect.id === draggedId) continue;
+    last = rect;
+    if (center >= rect.left && center <= rect.right) {
+      targetId = rect.id;
+      after = center - rect.left > rect.width / 2;
+    }
+  }
+  if (targetId) return { targetId, after };
+  // Fora das colunas: se o centro passou da última, iria para o fim — mas
+  // "fim" é o mesmo que "soltar depois da última", então devolve a última.
+  if (!last || center <= last.right) return null;
+  return { targetId: last.id, after: true };
+}
+
+/** Retângulo vertical (coordenadas da tela) de uma linha, com a linha seguinte. */
+export interface RowRect {
+  id: string;
+  top: number;
+  bottom: number;
+  height: number;
+  /** Id da próxima linha renderizada (`null` = a arrastada vai para o fim). */
+  nextId: string | null;
+}
+
+/**
+ * Deriva **antes de qual linha** soltar, a partir do centro vertical do
+ * arraste e dos retângulos medidos (sem tocar no DOM). O centro na metade
+ * inferior da linha (`center - rect.top > rect.height/2`) aponta para a linha
+ * seguinte — o equivalente ao antigo `nextElementSibling`. Devolve `undefined`
+ * quando o centro está fora de todas as linhas (nada a atualizar).
+ */
+export function resolveRowDropTarget(
+  rects: RowRect[],
+  center: number,
+): string | null | undefined {
+  for (const rect of rects) {
+    if (center < rect.top || center > rect.bottom) continue;
+    if (!rect.id) continue;
+    return center - rect.top > rect.height / 2 ? rect.nextId : rect.id;
+  }
+  return undefined;
+}
+
 /**
  * Aplica ao array completo de colunas a ordem `order` (ids das colunas
  * **visíveis**), mantendo as colunas ocultas nas mesmas posições. Usado para

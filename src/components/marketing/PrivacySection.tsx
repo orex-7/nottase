@@ -11,7 +11,7 @@ const POINTS = [
     icon: UserCheck,
     title: "Só o seu conteúdo",
     description:
-      "Cada evento e database pertence a uma conta. Você vê e edita apenas o que é seu.",
+      "Cada projeto e database pertence a uma conta. Você vê e edita apenas o que é seu.",
   },
   {
     icon: Lock,

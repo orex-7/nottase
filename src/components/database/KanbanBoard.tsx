@@ -1,6 +1,6 @@
 "use client";
 
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   MoreHorizontal,
@@ -55,7 +55,7 @@ interface KanbanBoardProps {
  * cards podem ser arrastados entre colunas (e reordenados dentro de uma coluna),
  * atualizando o valor de grupo e a ordem; uma linha indica onde o card vai cair.
  */
-export function KanbanBoard({
+export const KanbanBoard = memo(function KanbanBoard({
   columns,
   rows,
   groupColumn,
@@ -391,4 +391,4 @@ export function KanbanBoard({
       ))}
     </div>
   );
-}
+});

@@ -74,7 +74,7 @@ export interface AutoGenerateResult {
  * `recorrence.lastGenerated + 1 dia` (ou `recurrence.startDate`, na primeira vez)
  * e **hoje** (inclusive). Depois grava a última data gerada no modelo para não
  * duplicar em execuções futuras. Cada linha recebe:
- * - a data da ocorrência na coluna de `date` (para aparecer no calendário);
+ * - a data da ocorrência na coluna de `date`;
  * - o horário (`recurrence.time`) na chave reservada `PAGE_TIME_KEY`;
  * - o nome do modelo na primeira coluna de texto/pessoa (título);
  * - o conteúdo do modelo na chave reservada `PAGE_CONTENT_KEY`.

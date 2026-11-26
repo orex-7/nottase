@@ -19,13 +19,19 @@ export function LoginButton({ redirectTo = "/" }: LoginButtonProps) {
     setError(null);
     const supabase = createClient();
 
+    // A URL de callback precisa casar EXATAMENTE com uma entrada da allowlist
+    // de Redirect URLs do Supabase — entradas sem wildcard não aceitam query
+    // string. Só anexamos `?redirectTo=` quando o destino difere do padrão
+    // (`/app`); o callback (`/auth/callback`) já usa `/app` como fallback.
+    const callbackUrl = `${window.location.origin}/auth/callback`;
+    const oauthRedirectTo =
+      redirectTo && redirectTo !== "/app"
+        ? `${callbackUrl}?redirectTo=${encodeURIComponent(redirectTo)}`
+        : callbackUrl;
+
     const { error } = await supabase.auth.signInWithOAuth({
       provider: "google",
-      options: {
-        redirectTo: `${window.location.origin}/auth/callback?redirectTo=${encodeURIComponent(
-          redirectTo,
-        )}`,
-      },
+      options: { redirectTo: oauthRedirectTo },
     });
 
     if (error) {

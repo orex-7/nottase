@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { CalendarDays } from "lucide-react";
+import { LayoutDashboard } from "lucide-react";
 
 /** Rodapé mínimo da landing. */
 export function LandingFooter() {
@@ -8,7 +8,7 @@ export function LandingFooter() {
       <div className="mx-auto flex max-w-6xl flex-col items-center justify-between gap-4 px-4 py-8 sm:flex-row sm:px-6">
         <div className="flex items-center gap-2">
           <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-primary/10">
-            <CalendarDays className="h-3.5 w-3.5 text-primary" />
+            <LayoutDashboard className="h-3.5 w-3.5 text-primary" />
           </span>
           <span className="text-sm font-medium">Nottase</span>
         </div>

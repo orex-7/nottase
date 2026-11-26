@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { ICON_BY_NAME, ICON_OPTIONS, databaseIcon } from "@/lib/database-icons";
+import {
+  ICON_BY_NAME,
+  ICON_OPTIONS,
+  databaseIcon,
+  pageIcon,
+} from "@/lib/database-icons";
+import { FileText } from "lucide-react";
 
 describe("ícones de database/propriedade", () => {
   it("oferece 100 opções, sem nomes repetidos", () => {
@@ -20,5 +26,19 @@ describe("ícones de database/propriedade", () => {
     const fallback = databaseIcon(null);
     expect(databaseIcon("IconeQueNaoExiste")).toBe(fallback);
     expect(databaseIcon(undefined)).toBe(fallback);
+  });
+});
+
+describe("ícone da página do item", () => {
+  it("resolve um ícone pelo nome persistido", () => {
+    const first = ICON_OPTIONS[0];
+    expect(pageIcon(first.name)).toBe(first.icon);
+  });
+
+  it("cai no FileText quando o nome é vazio, desconhecido ou ausente", () => {
+    expect(pageIcon("")).toBe(FileText);
+    expect(pageIcon("IconeQueNaoExiste")).toBe(FileText);
+    expect(pageIcon(null)).toBe(FileText);
+    expect(pageIcon(undefined)).toBe(FileText);
   });
 });

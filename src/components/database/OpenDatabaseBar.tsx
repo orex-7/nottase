@@ -85,7 +85,13 @@ export function OpenDatabaseBar({
             <div
               key={db.id}
               className={cn(
-                "group flex max-w-[14rem] flex-none items-stretch",
+                // Todas as abas têm a MESMA largura fixa; o nome truncado
+                // garante que o layout não varie com o tamanho do texto.
+                // `before:` desenha a barra vertical de divisão em altura cheia,
+                // à esquerda de TODAS as abas — a da primeira separa as abas do
+                // botão de minimizar a sidebar. A última aba ganha também um
+                // divisor à direita (`last:after:`) para fechar a faixa.
+                "group relative flex w-40 flex-none items-stretch before:absolute before:inset-y-0 before:left-0 before:w-px before:bg-border last:after:absolute last:after:inset-y-0 last:after:right-0 last:after:w-px last:after:bg-border",
                 isActive
                   ? "bg-accent font-medium text-foreground"
                   : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
@@ -96,7 +102,7 @@ export function OpenDatabaseBar({
                 onClick={() => onOpenDatabase(db.id)}
                 title={db.name}
                 aria-current={isActive ? "true" : undefined}
-                className="flex min-w-0 items-center gap-1 pl-3 pr-1 text-xs"
+                className="flex min-w-0 flex-1 items-center gap-1 pl-3 pr-1 text-xs"
               >
                 <TabIcon className="h-3.5 w-3.5 flex-none" />
                 <span className="min-w-0 truncate">{db.name}</span>

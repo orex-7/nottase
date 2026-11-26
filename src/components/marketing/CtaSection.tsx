@@ -1,4 +1,4 @@
-import { CalendarDays } from "lucide-react";
+import { LayoutDashboard } from "lucide-react";
 
 import { LoginButton } from "@/components/auth/LoginButton";
 
@@ -14,14 +14,14 @@ export function CtaSection() {
           />
           <div className="relative flex flex-col items-center gap-5">
             <span className="flex h-12 w-12 items-center justify-center rounded-full bg-primary/10">
-              <CalendarDays className="h-6 w-6 text-primary" />
+              <LayoutDashboard className="h-6 w-6 text-primary" />
             </span>
             <h2 className="max-w-2xl text-balance text-3xl font-semibold tracking-tight sm:text-4xl">
-              Comece a organizar o seu ano agora
+              Comece a organizar seus projetos agora
             </h2>
             <p className="max-w-xl text-base text-muted-foreground">
-              Entre com o Google e tenha seus 12 meses, projetos e páginas prontos
-              em segundos.
+              Entre com o Google e tenha seus projetos, databases e páginas
+              prontos em segundos.
             </p>
             <div className="w-full max-w-xs">
               <LoginButton redirectTo="/app" />

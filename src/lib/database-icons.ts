@@ -228,3 +228,15 @@ export function databaseIcon(icon: string | null | undefined) {
   }
   return Table2;
 }
+
+/**
+ * Resolve o ícone da página de um item a partir do nome persistido. Quando
+ * ausente ou desconhecido, cai no ícone padrão de página (`FileText`).
+ */
+export function pageIcon(icon: string | null | undefined) {
+  if (icon) {
+    const custom = ICON_BY_NAME[icon];
+    if (custom) return custom;
+  }
+  return FileText;
+}

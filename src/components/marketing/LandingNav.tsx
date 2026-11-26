@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { CalendarDays } from "lucide-react";
+import { LayoutDashboard } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 
@@ -16,7 +16,7 @@ export function LandingNav() {
       <div className="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
         <Link href="/" className="flex items-center gap-2">
           <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-primary/10">
-            <CalendarDays className="h-4 w-4 text-primary" />
+            <LayoutDashboard className="h-4 w-4 text-primary" />
           </span>
           <span className="text-sm font-semibold">Nottase</span>
         </Link>

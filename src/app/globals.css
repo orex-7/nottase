@@ -149,10 +149,11 @@
   outline: none;
   min-height: 100%;
   line-height: 1.6;
-  /* Gutter à esquerda para o botão "+" do editor (estilo Notion), de modo que
-     ele fique na margem, sem sobrepor o texto da linha. O padding à direita
-     mantém a margem simétrica, com o conteúdo afastado das duas bordas. */
-  padding-left: 2.25rem;
+  /* Gutter à esquerda para os botões "+" e da alça de arraste do editor
+     (estilo Notion), de modo que fiquem na margem, sem sobrepor o texto da
+     linha. O padding à direita mantém a margem simétrica, com o conteúdo
+     afastado das duas bordas. */
+  padding-left: 3rem;
   padding-right: 2.25rem;
   /* Espaço livre no fim da página (~10% da altura da tela) para que o último
      bloco não fique colado na borda inferior, facilitando continuar
@@ -314,6 +315,49 @@
 }
 
 /* ------------------------------------------------------------------------- */
+/* Layout lado a lado (nós BlockColumns / BlockColumn).                        */
+/* Um container flex com N colunas iguais; criado ao arrastar um bloco para    */
+/* a lateral de outro (ex.: uma imagem ao lado de outra).                      */
+/* ------------------------------------------------------------------------- */
+.tiptap-content [data-block-columns] {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.5rem;
+  margin: 0.5rem 0;
+}
+.tiptap-content [data-block-column] {
+  flex: 1 1 0;
+  min-width: 0;
+  position: relative;
+}
+/* Da SEGUNDA coluna em diante, reserva um gutter à esquerda (onde ficam o "+" */
+/* e a alça) para que os botões não sobreponham o conteúdo da coluna anterior.  */
+/* A primeira coluna não precisa: usa o gutter já existente do `.tiptap-content`.*/
+.tiptap-content [data-block-column]:not(:first-child) {
+  padding-left: 3rem;
+}
+/* Dentro de uma coluna o conteúdo não precisa das margens verticais extras
+   que separam blocos empilhados. */
+.tiptap-content [data-block-column] > * {
+  margin-top: 0;
+}
+.tiptap-content [data-block-column] > * + * {
+  margin-top: 0.5rem;
+}
+/* Em telas estreitas, as colunas voltam a empilhar para não espremer o texto. */
+@media (max-width: 640px) {
+  .tiptap-content [data-block-columns] {
+    display: block;
+  }
+  .tiptap-content [data-block-column] {
+    padding-left: 0;
+  }
+  .tiptap-content [data-block-column] + [data-block-column] {
+    margin-top: 0.75rem;
+  }
+}
+
+/* ------------------------------------------------------------------------- */
 /* Redimensionamento de imagem (ResizableNodeView do TipTap).                  */
 /* Estrutura montada pelo NodeView:                                            */
 /*   div[data-resize-container]  (flex; recebe .ProseMirror-selectednode)      */
@@ -337,44 +381,44 @@
 }
 .tiptap-content [data-resize-wrapper] img {
   margin: 0;
-}
-
-/* Contorno sutil quando a imagem está selecionada (estilo Notion). */
-.tiptap-content [data-resize-container].ProseMirror-selectednode
-  [data-resize-wrapper] {
-  outline: 2px solid hsl(var(--ring));
-  outline-offset: 2px;
-  border-radius: 0.5rem;
+  /* A extensão grava `width`/`height` inline (px). Ao arrastar para além da
+     LARGURA TOTAL da página, a altura continuava crescendo. Com `height: auto`
+     (vence o inline) a altura acompanha a largura REAL (limitada por
+     `max-width: 100%`), então a imagem não fica mais alta que a proporção
+     permitida pela largura do conteúdo. */
+  max-width: 100% !important;
+  height: auto !important;
 }
 
 /* Alças de redimensionamento: invisíveis por padrão; aparecem ao passar o    */
 /* mouse sobre a imagem ou quando ela está selecionada.                       */
-/* Cada alça fica no MEIO de uma borda lateral (esquerda e direita). O         */
-/* NodeView estica a alça ao longo da borda (left/right: top+bottom = 0),      */
-/* então sobrescrevemos o lado oposto com `!important` e usamos `translate`    */
-/* para centralizar a bolinha no meio.                                         */
+/* Cada alça fica no MEIO de uma borda lateral (esquerda e direita), como uma  */
+/* BARRA vertical. O NodeView estica a alça ao longo da borda (left/right:     */
+/* top+bottom = 0), então sobrescrevemos o lado oposto com `!important` e      */
+/* usamos `translate` para centralizar a barra no meio da borda.               */
 .tiptap-content [data-resize-handle] {
-  width: 12px;
-  height: 12px;
+  width: 4px;
+  height: 56px;
   border-radius: 9999px;
-  background-color: #ffffff;
-  border: 2px solid hsl(var(--primary, 222 47% 11%));
+  background-color: hsl(var(--muted-foreground) / 0.4);
+  border: none;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.25);
   opacity: 0;
   z-index: 10;
   transition: opacity 0.12s ease;
 }
 
-/* Meio da borda esquerda e direita: centraliza verticalmente. */
+/* Meio da borda esquerda e direita: centraliza verticalmente e posiciona a
+   barra um pouco para DENTRO da imagem. */
 .tiptap-content [data-resize-handle="left"] {
   top: 50% !important;
   bottom: auto !important;
-  transform: translate(-50%, -50%);
+  transform: translate(calc(-50% + 6px), -50%);
 }
 .tiptap-content [data-resize-handle="right"] {
   top: 50% !important;
   bottom: auto !important;
-  transform: translate(50%, -50%);
+  transform: translate(calc(50% - 6px), -50%);
 }
 
 .tiptap-content [data-resize-container]:hover [data-resize-handle],
@@ -385,25 +429,19 @@
   opacity: 1;
 }
 
-/* Leve realce no hover da alça (mantendo o translate de centralização). */
+/* Hover da alça: apenas mantém o translate de centralização (sem `scale`, que
+   aumentava a altura da barra). */
 .tiptap-content [data-resize-handle="left"]:hover {
-  transform: translate(-50%, -50%) scale(1.15);
+  transform: translate(calc(-50% + 6px), -50%);
 }
 .tiptap-content [data-resize-handle="right"]:hover {
-  transform: translate(50%, -50%) scale(1.15);
+  transform: translate(calc(50% - 6px), -50%);
 }
 
 /* Cursores por borda, para indicar a direção do redimensionamento. */
 .tiptap-content [data-resize-handle="left"],
 .tiptap-content [data-resize-handle="right"] {
   cursor: ew-resize;
-}
-
-/* Enquanto arrasta, deixa claro que a imagem está sendo redimensionada. */
-.tiptap-content [data-resize-container][data-resize-state="true"]
-  [data-resize-wrapper] {
-  outline: 2px solid hsl(var(--ring));
-  outline-offset: 2px;
 }
 
 /* Lista de tarefas (checkbox) gerada pelo TaskList/TaskItem do TipTap. */
@@ -441,6 +479,15 @@
 .tiptap-content .tableWrapper {
   margin: 0.75rem 0;
   overflow-x: auto;
+  /* Reserva a faixa do botão "+ inserir linha abaixo" (renderizado logo abaixo
+     da tabela). Assim a barra de rolagem horizontal fica ABAIXO desse botão. */
+  padding-bottom: 1.75rem;
+  /* Cursor padrão (seta) sobre a barra de rolagem e a área reservada; as
+     células restauram o cursor de texto abaixo para edição. */
+  cursor: default;
+  /* Evita o "scroll anchoring" reposicionar a rolagem horizontal quando o
+     conteúdo/largura da tabela muda (a barra voltava ao início). */
+  overflow-anchor: none;
 }
 .tiptap-content table {
   border-collapse: collapse;
@@ -458,6 +505,8 @@
   vertical-align: top;
   position: relative;
   min-width: 4rem;
+  /* Mantém o cursor de texto (edição) mesmo com o wrapper em `cursor: default`. */
+  cursor: text;
 }
 .tiptap-content table th {
   background: hsl(var(--muted));

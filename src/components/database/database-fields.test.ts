@@ -5,7 +5,10 @@ import {
   linkHref,
   moveColumnTo,
   relatedDatabaseFor,
+  resolveColumnDropTarget,
+  resolveRowDropTarget,
 } from "@/components/database/database-fields";
+import type { ColumnRect, RowRect } from "@/components/database/database-fields";
 import type { Column, Database } from "@/types/database";
 
 function db(id: string, columns: Column[] = []): Database {
@@ -140,6 +143,88 @@ describe("applyVisibleColumnOrder", () => {
     expect(ids(applyVisibleColumnOrder(columns, ["a", "b"], ["a", "b"]))).toEqual(
       ["a", "b"],
     );
+  });
+});
+
+describe("resolveColumnDropTarget", () => {
+  /** Coluna de largura 100 com o `left` dado. */
+  const col = (id: string, left: number): ColumnRect => ({
+    id,
+    left,
+    right: left + 100,
+    width: 100,
+  });
+  /** a=[0,100], b=[100,200], c=[200,300]. */
+  const rects = [col("a", 0), col("b", 100), col("c", 200)];
+
+  it("aponta o destino e a metade pela régua do centro", () => {
+    // Metade esquerda de 'b' -> antes de 'b'.
+    expect(resolveColumnDropTarget(rects, "a", 120)).toEqual({
+      targetId: "b",
+      after: false,
+    });
+    // Metade direita de 'b' -> depois de 'b'.
+    expect(resolveColumnDropTarget(rects, "a", 180)).toEqual({
+      targetId: "b",
+      after: true,
+    });
+  });
+
+  it("ignora a própria coluna arrastada", () => {
+    // Centro sobre 'a' (coluna arrastada): a busca pula 'a' e não acha nada.
+    expect(resolveColumnDropTarget(rects, "a", 50)).toBeNull();
+    // Centro sobre 'b', arrastando 'a' -> 'b'.
+    expect(resolveColumnDropTarget(rects, "a", 150)).toEqual({
+      targetId: "b",
+      after: false,
+    });
+  });
+
+  it("vai para depois da última quando o centro passa dela", () => {
+    // Passou de 'c' (right=300) -> soltar depois de 'c'.
+    expect(resolveColumnDropTarget(rects, "a", 360)).toEqual({
+      targetId: "c",
+      after: true,
+    });
+  });
+
+  it("não move quando o centro fica sobre apenas a arrastada", () => {
+    // Centro dentro de 'b' mas arrastando 'b': só a arrastada está sob o centro.
+    expect(resolveColumnDropTarget(rects, "b", 150)).toBeNull();
+  });
+
+  it("não move quando só existe a coluna arrastada", () => {
+    expect(resolveColumnDropTarget([col("a", 0)], "a", 50)).toBeNull();
+  });
+});
+
+describe("resolveRowDropTarget", () => {
+  /** Linha de altura 40 com o `top` dado. */
+  const row = (id: string, top: number, nextId: string | null): RowRect => ({
+    id,
+    top,
+    bottom: top + 40,
+    height: 40,
+    nextId,
+  });
+  /** r1=[0,40] -> r2, r2=[40,80] -> r3, r3=[80,120] -> fim. */
+  const rects = [row("r1", 0, "r2"), row("r2", 40, "r3"), row("r3", 80, null)];
+
+  it("usa a própria linha na metade de cima", () => {
+    expect(resolveRowDropTarget(rects, 10)).toBe("r1");
+  });
+
+  it("usa a linha seguinte na metade de baixo", () => {
+    expect(resolveRowDropTarget(rects, 30)).toBe("r2");
+  });
+
+  it("devolve null (fim da lista) na metade de baixo da última", () => {
+    expect(resolveRowDropTarget(rects, 110)).toBeNull();
+  });
+
+  it("devolve undefined quando o centro está fora das linhas", () => {
+    expect(resolveRowDropTarget(rects, 500)).toBeUndefined();
+    expect(resolveRowDropTarget([], 0)).toBeUndefined();
   });
 });
 

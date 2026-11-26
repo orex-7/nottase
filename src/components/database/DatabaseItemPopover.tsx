@@ -45,22 +45,23 @@ function optionsForColumn(column: Column) {
 }
 
 interface DatabaseItemPopoverProps {
-  /** Id do database de origem do evento. */
+  /** Id do database de origem do item referenciado. */
   databaseId: string;
-  /** Id da linha (item) correspondente ao evento clicado. */
+  /** Id da linha (item) correspondente ao item referenciado. */
   rowId: string;
   /** Elemento usado como âncora para posicionar o popover. */
   anchorEl: HTMLElement | null;
-  /** Chamado após qualquer edição persistida (para o calendário recarregar). */
+  /** Chamado após qualquer edição persistida (para o chamador recarregar). */
   onUpdated: () => void;
   /** Fecha o popover. */
   onClose: () => void;
 }
 
 /**
- * Popover ancorado a um item do calendário que veio de um database. Mostra as
- * propriedades da linha e permite editá-las (caixa de seleção, seleção, seleção
- * múltipla, data, texto/número), persistindo cada alteração no Supabase.
+ * Popover ancorado a um item referenciado (a partir de um chip de relação da
+ * Tabela). Mostra as propriedades da linha e permite editá-las (caixa de
+ * seleção, seleção, seleção múltipla, data, texto/número), persistindo cada
+ * alteração no Supabase.
  */
 export function DatabaseItemPopover({
   databaseId,
